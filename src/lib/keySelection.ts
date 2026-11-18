@@ -300,12 +300,21 @@ const ERASE_KEYS = { backspace: "\x7f", delete: "\x1b[3~" } as const;
  *    that itself — deletes on top would take the text beside it);
  *  - the program's cursor is not at the head. Deleting starts from the cursor,
  *    and only a cursor at one end of the selection deletes exactly it;
- *  - a cell holds no character, or more than one UTF-16 unit (an emoji, a
- *    letter with a combining mark). One cell is then not one press of a delete
- *    key in every program, and there is no telling which this one is;
+ *  - a cell holds more than one UTF-16 unit (an emoji, a letter with a
+ *    combining mark). One cell is then not one press of a delete key in every
+ *    program, and there is no telling which this one is;
  *  - the selection runs onto a row the terminal did not wrap by itself. An
  *    agent's input box breaks its own lines, at words and with an indent, so
  *    there the cells between two ends are not the characters between them.
+ *
+ * A cell that holds NOTHING counts as one character, a space: on one row, the
+ * cells between two places the program put its cursor are its text, and a space
+ * is the one character a program need not draw. Claude Code never draws a space
+ * at the end of its input (through ConPTY it arrives as "erase to end of
+ * line"), so with such cells refused, "hello world " selected whole lost only
+ * its "h". It is the same blank `unchanged` already treats as a space. The
+ * exception is the last cell of a row the selection carries on from: there an
+ * empty cell is the gap a program leaves before its own line break.
  */
 export function keySelErase(sel: KeySel, screen: KeySelScreen): string | null {
   const range = keySelRange(sel);
@@ -315,9 +324,12 @@ export function keySelErase(sel: KeySel, screen: KeySelScreen): string | null {
   }
   let presses = 0;
   for (let at = range.start; at < range.start + range.length; at++) {
-    if (at > range.start && at % screen.cols === 0 && !screen.wrapped(at)) return null;
+    if (at > range.start && at % screen.cols === 0) {
+      // Onto the next row: only where the terminal wrapped a row it had filled.
+      if (!screen.wrapped(at) || screen.cell(at - 1) === "") return null;
+    }
     if (screen.width(at) === 0) continue; // the second cell of a wide character
-    if (screen.cell(at).length !== 1) return null;
+    if (screen.cell(at).length > 1) return null;
     presses++;
   }
   if (presses === 0) return null;

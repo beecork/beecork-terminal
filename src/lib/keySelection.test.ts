@@ -37,6 +37,8 @@ class Screen implements KeySelScreen {
   special = new Map<number, string>();
   /** rows the terminal wrapped onto: they carry on the row above */
   wraps = new Set<number>();
+  /** cells of a row's text that the program never drew: they hold nothing */
+  undrawn = new Set<number>();
   row = 0;
   col = 0;
 
@@ -53,6 +55,7 @@ class Screen implements KeySelScreen {
   cell(offset: number) {
     const special = this.special.get(offset);
     if (special !== undefined) return special;
+    if (this.undrawn.has(offset)) return "";
     return (this.rows[Math.floor(offset / this.cols)] ?? "").charAt(offset % this.cols);
   }
   width(offset: number) {
@@ -96,6 +99,11 @@ class Screen implements KeySelScreen {
   /** The cell at (row, col) holds `chars` — more than one UTF-16 unit, say. */
   holds(row: number, col: number, chars: string) {
     this.special.set(this.at(row, col), chars);
+    return this;
+  }
+  /** The program skipped the cell at (row, col) instead of drawing its space. */
+  skipped(row: number, col: number) {
+    this.undrawn.add(this.at(row, col));
     return this;
   }
   /** The terminal wrapped the text onto `row`. */
@@ -619,6 +627,25 @@ describe("deleting the selected text", () => {
     expect(keySelErase(sel, s)).toBeNull();
   });
 
+  // "hello world " selected whole lost only its "h": Claude Code does not draw
+  // the space at the end of its input, so that cell holds nothing — and a cell
+  // holding nothing used to be a reason to send no deletes at all.
+  it("counts a space the program did not draw", () => {
+    const s = new Screen();
+    s.put(5, "> hello world").to(5, 14); // the cursor is past an undrawn space
+    const sel = answer(s, keySelPress(null, s, 0), 5, 2).sel!;
+    expect(keySelRange(sel)).toEqual({ start: s.at(5, 2), length: 12 });
+    expect(s.cell(s.at(5, 13))).toBe("");
+    expect(keySelErase(sel, s)).toBe(DEL.repeat(12));
+
+    // …and one in the middle, where a run of spaces was skipped over.
+    const t = new Screen();
+    t.put(5, "> ab  cd").skipped(5, 4).skipped(5, 5).to(5, 8);
+    const mid = answer(t, keySelPress(null, t, 0), 5, 2).sel!;
+    expect(t.cell(t.at(5, 4))).toBe("");
+    expect(keySelErase(mid, t)).toBe(DEL.repeat(6));
+  });
+
   describe("across rows", () => {
     /** A line that fills row 5 and carries on, on row 6, with "tail". */
     function twoRows() {
@@ -642,7 +669,10 @@ describe("deleting the selected text", () => {
       expect(keySelErase(sel, s)).toBeNull();
     });
 
-    it("is nothing when the selection takes in cells nothing was written to", () => {
+    // A row the terminal wrapped was full when it did. One that ends in an
+    // empty cell was broken by the program, whatever the row below says: the
+    // gap up to the edge is not text.
+    it("is nothing when the row it carries on from does not reach the edge", () => {
       // "word" ends short of the edge; the box carries on below, indented.
       const s = new Screen();
       s.put(5, "> some word").put(6, "  next").wrapOnto(6);
