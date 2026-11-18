@@ -1,11 +1,12 @@
-// Keyboard selection at the prompt (Windows): Shift+Left / Shift+Right, and with
-// Ctrl a word at a time — like an editor. Type "Molecule", hold Shift, tap Left:
-// the word highlights, and Ctrl+C copies it (clipboardKeyAction in termKeys sees
-// a selection → "copy").
+// Keyboard selection at the prompt (Windows): Shift+Left / Shift+Right, with
+// Ctrl a word at a time, and Shift+Home / Shift+End to the start or end of the
+// line — like an editor. Type "Molecule", hold Shift, tap Left: the word
+// highlights, and Ctrl+C copies it (clipboardKeyAction in termKeys sees a
+// selection → "copy").
 //
 // WHOSE SELECTION IT IS. Some programs select by themselves: PowerShell's
 // PSReadLine does, paints the selection, replaces it when you type and copies
-// it on Ctrl+C — and has more selection keys than these (Shift+Home, Ctrl+A).
+// it on Ctrl+C — and has more selection keys than these (Ctrl+A).
 // A second selection on top of that one can only fall out of step with it, and
 // then Ctrl+C copies the wrong text. So where the program paints a selection of
 // its own, the terminal stays out: it shows nothing and Ctrl+C goes to the
@@ -61,9 +62,15 @@
 type KeyLike = Pick<KeyboardEvent, "key" | "ctrlKey" | "shiftKey" | "altKey" | "metaKey">;
 
 /** Shift+Left / Shift+Right — with or without Ctrl, which is the program's
- *  jump-a-word. Nothing else: Shift+Up/Down belong to the program's history. */
+ *  jump-a-word — and Shift+Home / Shift+End. These are keys a program answers
+ *  by moving its cursor, Shift or no Shift, which is all a selection needs: the
+ *  highlight follows the cursor wherever the program's Home or End takes it
+ *  (the start of the row, in a box of several). Home and End WITHOUT Ctrl only:
+ *  Ctrl+Home and Ctrl+End delete to the start or end of the line in cmd.exe.
+ *  Nothing else: Shift+Up/Down belong to the program's history. */
 export function isSelectionKey(e: KeyLike): boolean {
   if (!e.shiftKey || e.altKey || e.metaKey) return false;
+  if (e.key === "Home" || e.key === "End") return !e.ctrlKey;
   return e.key === "ArrowLeft" || e.key === "ArrowRight";
 }
 

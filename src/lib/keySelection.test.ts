@@ -153,7 +153,28 @@ describe("selection keys", () => {
     expect(isSelectionKey(key("ArrowUp", { shiftKey: true }))).toBe(false);
     expect(isSelectionKey(key("ArrowLeft", { shiftKey: true, altKey: true }))).toBe(false);
     expect(isSelectionKey(key("ArrowLeft", { shiftKey: true, metaKey: true }))).toBe(false);
-    expect(isSelectionKey(key("Home", { shiftKey: true }))).toBe(false);
+    expect(isSelectionKey(key("PageUp", { shiftKey: true }))).toBe(false);
+  });
+
+  it("are Shift+Home and Shift+End too, but never with Ctrl", () => {
+    expect(isSelectionKey(key("Home", { shiftKey: true }))).toBe(true);
+    expect(isSelectionKey(key("End", { shiftKey: true }))).toBe(true);
+    expect(isSelectionKey(key("Home"))).toBe(false);
+    expect(isSelectionKey(key("End"))).toBe(false);
+    // Ctrl+Home / Ctrl+End delete to the start or end of the line in cmd.exe:
+    // not a cursor move to follow.
+    expect(isSelectionKey(key("Home", { shiftKey: true, ctrlKey: true }))).toBe(false);
+    expect(isSelectionKey(key("End", { shiftKey: true, ctrlKey: true }))).toBe(false);
+    expect(isSelectionKey(key("Home", { shiftKey: true, altKey: true }))).toBe(false);
+  });
+
+  // The program jumps its cursor the whole way in one answer; the selection
+  // follows it there like any other move.
+  it("Shift+Home selects back to where the program puts its cursor", () => {
+    const s = prompt("hello world");
+    const sel = answer(s, keySelPress(null, s, 0), 5, 8).sel!;
+    expect(s.text(sel)).toBe("hello world");
+    expect(keySelErase(sel, s)).toBe("\x1b[3~".repeat(11));
   });
 
   it("modifier-only keys don't count as input that ends a selection", () => {

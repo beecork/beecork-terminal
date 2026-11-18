@@ -411,7 +411,7 @@ export default function TerminalPane({
     });
     termRef.current = term;
 
-    // Keyboard selection — Shift+Left/Right, where the program at the prompt
+    // Keyboard selection — Shift+Left/Right/Home/End, where the program at the prompt
     // has no selection of its own (see lib/keySelection, which holds the
     // rules). All of it lives in this closure: one per terminal.
     let keySel: KeySel | null = null;
