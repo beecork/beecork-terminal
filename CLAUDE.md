@@ -25,7 +25,7 @@ read it before changing that mechanism.
   keyed on `ShellKind`. Never emit POSIX single quotes unconditionally; cmd takes
   them literally. The webview must not make this decision — it can only guess
   from a user-agent string, and "Windows" is two incompatible shells.
-- **Windows sessions run PowerShell — and a bare PowerShell breaks two things**
+- **Windows sessions run PowerShell — and a bare PowerShell breaks three things**
   (`shell.rs`). The default chain is `pwsh` 7 (PATH, absolute entries only, then
   Program Files) → Windows PowerShell 5.1 by absolute path → `COMSPEC`; each is
   tried until one starts, so a broken pwsh degrades instead of bricking the pane.
@@ -38,14 +38,24 @@ read it before changing that mechanism.
   `.ps1` shims PowerShell prefers over their `.cmd` twins, so `npm` fails — only
   when NO scope sets a policy does the session get Process-scope `RemoteSigned`
   (an environment variable: whatever the session starts inherits it; nothing is
-  written to the registry). The hook does NOTHING outside `FullLanguage` mode:
+  written to the registry);
+  (3) PSReadLine forgets where a FOLDED prompt ends once the terminal gets wider
+  (it keeps `column % width`), so a tab opened in a small window and then
+  maximised wrote the next key into the middle of the path and erased the rest —
+  the hook stores the prompt's text and width, and an `OnIdle` handler has
+  PSReadLine redraw it in place (`InvokePrompt`), REPLAYING the stored text
+  rather than evaluating the user's prompt again. It acts only when the cursor
+  is exactly where that prompt must end, else it leaves PSReadLine alone; the
+  statement before the user's prompt call must stay the `$?` one.
+  The hook does NOTHING outside `FullLanguage` mode:
   under WDAC/AppLocker its .NET calls are refused, the error escaped `prompt` on
   every command, and the user's prompt was gone. It must stay one line with no
   `"` (CreateProcess quoting) — pinned. A Scoop `pwsh.exe` on PATH is a stand-in
   that starts the real one; `find_pwsh` launches what its `.shim` names, or the
   process whose cwd we poll would be the stand-in's and never move. The proofs
-  that need a real PowerShell — `powershell_sessions_follow_cd_and_can_run_local_scripts`
-  and `the_hook_leaves_a_constrained_powershell_alone` — are Windows-only and CI
+  that need a real PowerShell — `powershell_sessions_follow_cd_and_can_run_local_scripts`,
+  `a_folded_powershell_prompt_survives_being_widened` and
+  `the_hook_leaves_a_constrained_powershell_alone` — are Windows-only and CI
   never runs them: run `cargo test` on Windows when touching any of this.
 - **Spawn a login shell (`-l`) on unix.** Without it `~/.zprofile` never runs,
   Homebrew never enters PATH, and CLIs report `ffmpeg`/`sox`/`gh` as missing

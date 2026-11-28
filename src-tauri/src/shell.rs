@@ -5,7 +5,7 @@
 // docs and search results hand Windows users failed with "not recognized". The
 // default is now PowerShell (7 when installed, else the built-in 5.1), with cmd
 // one Settings choice away. Getting there took more than swapping the program:
-// see `POWERSHELL_HOOK` for the two things a bare PowerShell breaks.
+// see `POWERSHELL_HOOK` for the three things a bare PowerShell breaks.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -193,7 +193,7 @@ pub(crate) fn launch_args(program: &str) -> &'static [&'static str] {
 
 /// Run once in every PowerShell session, after the user's profile. One line, no
 /// double quotes — it reaches PowerShell through CreateProcess quoting, and both
-/// are pinned by a test. It fixes the two things a bare PowerShell breaks:
+/// are pinned by a test. It fixes the three things a bare PowerShell breaks:
 ///
 /// It does NOTHING in a session that is not in `FullLanguage` mode. Where WDAC
 /// or AppLocker enforce Constrained Language Mode, the two .NET calls below are
@@ -228,6 +228,42 @@ pub(crate) fn launch_args(program: &str) -> &'static [&'static str] {
 ///    PowerShell the session goes on to start — but nothing is written to the
 ///    registry, and no other terminal or program is affected. Any explicit
 ///    policy, including a deliberate `Restricted`, is left alone.
+///
+/// 3. THE PROMPT AFTER A RESIZE. PSReadLine remembers where the prompt ended as
+///    a column and a row. When the window changes width it corrects the row,
+///    and the column only as `column % new width` (`RecomputeInitialCoords`,
+///    the same in PSReadLine 2.0.0 and 2.4.5). That is right when a one-row
+///    prompt gets narrower and wrong whenever a prompt that was FOLDED when
+///    drawn gets wider: a 52-cell prompt drawn at 39 columns is remembered as
+///    column 13, the terminal rejoins the row at 122 columns, and the next key
+///    is written at column 13 — in the middle of the path, erasing the rest.
+///    That is every tab opened in a small window and then maximised; the
+///    default window with a large font and both panels is some 39 columns wide.
+///
+///    So the hook keeps what PSReadLine throws away — the prompt's text, and
+///    the width it was drawn at — and an `OnIdle` handler repairs the record.
+///    PSReadLine raises `OnIdle` every 300 ms while it waits at an EMPTY line,
+///    so the handler never runs under a program and never over typed text. On
+///    a width change it has PSReadLine write the prompt again where it already
+///    is (`InvokePrompt` with the row the prompt starts on), which records the
+///    true end. For that one call the wrapper REPLAYS the stored text instead
+///    of evaluating the user's prompt a second time, so nothing on screen
+///    changes — a theme's failed-command colour included.
+///
+///    It acts only when it can be exact: the prompt is one string holding
+///    nothing but text, colours (SGR) and OSC marks, and the cursor sits
+///    precisely where a prompt of that many cells must end at the new width —
+///    or ON its last cell, when it was drawn flush with the OLD right edge: the
+///    console holds the cursor there until the next character, and keeps it
+///    there through the reflow. Anything else — a prompt drawn with
+///    `Write-Host`, cursor movement, a second line, a prompt that ends flush
+///    with the NEW right edge — is left to PSReadLine exactly as before. So are
+///    text already typed when the width changes and a key pressed in the
+///    ~300 ms before the handler runs: the old behaviour, which Enter cures.
+///    `-SupportEvent` keeps the subscription out of `Get-EventSubscriber` and
+///    `Get-Job`. An idle session costs no more processor time with the handler
+///    than without (measured, pwsh 7.7). Pinned end to end, both cursor cases,
+///    by `a_folded_powershell_prompt_survives_being_widened` in `pty.rs`.
 pub(crate) const POWERSHELL_HOOK: &str = concat!(
     "if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage' -and ",
     "-not (Test-Path variable:global:__BeecorkPrompt)) { ",
@@ -238,11 +274,47 @@ pub(crate) const POWERSHELL_HOOK: &str = concat!(
     "} catch { if ($global:Error.Count) { $global:Error.RemoveAt(0) } }; ",
     "$global:__BeecorkPrompt = $function:prompt; ",
     "function global:prompt { ",
+    // The resize handler's redraw: the text as last shown, not a re-evaluation.
+    "if ($global:__BeecorkRedraw) { return $global:__BeecorkShown }; ",
     "$beecorkOk = $global:?; ",
-    "try { if ($PWD.Provider.Name -eq 'FileSystem') { [System.IO.Directory]::SetCurrentDirectory($PWD.ProviderPath) } } ",
+    // The folder first: the width has no console to read in a redirected
+    // session, and a throw there must not cost the folder tracking.
+    "try { if ($PWD.Provider.Name -eq 'FileSystem') { [System.IO.Directory]::SetCurrentDirectory($PWD.ProviderPath) }; ",
+    "$global:__BeecorkWidth = [Console]::BufferWidth } ",
     "catch { if ($global:Error.Count) { $global:Error.RemoveAt(0) } }; ",
+    // Nothing may run between this statement and the user's prompt: it is what
+    // sets the `$?` their prompt reads.
     "if (-not $beecorkOk) { Write-Error '' -ErrorAction Ignore }; ",
-    "if ($global:__BeecorkPrompt) { & $global:__BeecorkPrompt } else { 'PS ' + $PWD.Path + '> ' } ",
+    "$global:__BeecorkShown = if ($global:__BeecorkPrompt) { & $global:__BeecorkPrompt } else { 'PS ' + $PWD.Path + '> ' }; ",
+    "if ($null -ne $global:__BeecorkShown) { $global:__BeecorkShown } ",
+    "}; ",
+    "Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -SupportEvent -Action { ",
+    "try { ",
+    "$w = [Console]::BufferWidth; ",
+    "$o = $global:__BeecorkWidth; ",
+    "if ($o -and $w -ne $o) { ",
+    "$global:__BeecorkWidth = $w; ",
+    "$l = $null; $c = 0; ",
+    "[Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$l, [ref]$c); ",
+    "$p = $global:__BeecorkShown; ",
+    "if (-not $l -and $p -is [string]) { ",
+    // What takes no cell: colours, and OSC marks up to their BEL or ST.
+    r"$t = $p -replace '\x1b\[[0-9;:]*m|\x1b\][^\x07\x1b]*(\x07|\x1b.)', ''; ",
+    "$n = $Host.UI.RawUI.LengthInBufferCells($t); ",
+    // Where the cursor must be now: after the prompt's last cell — or ON it,
+    // when the prompt was drawn flush with the old right edge (the console then
+    // holds the cursor on the last cell until the next character arrives).
+    "$e = $n; ",
+    "if ([Console]::CursorLeft -ne $n % $w -and -not ($n % $o)) { $e = $n - 1 }; ",
+    "$y = [Console]::CursorTop - [int][Math]::Floor($e / $w); ",
+    // Exact or not at all: only text left, not flush with the NEW edge, the
+    // first row still on screen, and the cursor where such a prompt must end.
+    r"if ($t -notmatch '[\x00-\x1f\x7f]' -and $n % $w -and $y -ge 0 -and [Console]::CursorLeft -eq $e % $w) { ",
+    "$global:__BeecorkRedraw = $true; ",
+    "try { [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, $y) } ",
+    "finally { $global:__BeecorkRedraw = $false } ",
+    "} } } ",
+    "} catch { if ($global:Error.Count) { $global:Error.RemoveAt(0) } } ",
     "} ",
     "}",
 );
