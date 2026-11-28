@@ -9,6 +9,7 @@ import FirstRunModal from "./components/FirstRunModal";
 import SessionRail from "./components/SessionRail";
 import UpdateBanner from "./components/UpdateBanner";
 import ConfirmModal from "./components/ConfirmModal";
+import SubfoldersModal from "./components/SubfoldersModal";
 import ErrorBoundary from "./components/ErrorBoundary";
 import RenameInput from "./components/RenameInput";
 import PaneHeader from "./components/PaneHeader";
@@ -18,11 +19,12 @@ import {
   displayName,
   splitLayout,
   isResumableAgent,
+  subfolderTargets,
   type Session,
 } from "./lib/sessions";
 import { useSessionStatus } from "./lib/useSessionStatus";
 import { basename } from "./lib/paths";
-import { ptyCd, ptyInsertPaths, setWatchRoot } from "./lib/api";
+import { listDir, ptyCd, ptyInsertPaths, setWatchRoot } from "./lib/api";
 import { usePersistedState } from "./lib/persist";
 import { useDrag } from "./lib/useDrag";
 import { useRailWidth, paneRoom } from "./lib/useRailWidth";
@@ -45,6 +47,15 @@ export default function App() {
   const [openRequest, setOpenRequest] = useState<OpenRequest | null>(null);
   const [confirmClose, setConfirmClose] = useState<Session | null>(null);
   const [confirmCloseOthers, setConfirmCloseOthers] = useState<string | null>(null);
+  // "Open subfolders as sessions": what the folder holds, waiting for the user
+  // to choose. `error` instead when the folder could not be read at all.
+  const [subfolders, setSubfolders] = useState<{
+    parent: string;
+    afterId: string;
+    folders: { name: string; path: string }[];
+    error?: string;
+  } | null>(null);
+  const subfoldersAsk = useRef(0);
   const [railExpanded, setRailExpanded] = usePersistedState(
     "beecork.railExpanded",
     false,
@@ -86,6 +97,7 @@ export default function App() {
     activeId,
     setActiveId,
     create,
+    createMany,
     close,
     rename,
     toggleMark,
@@ -95,6 +107,7 @@ export default function App() {
     setRunning,
     setAgentId,
     clearResume,
+    clearStart,
     pairSessions,
     unpairSession,
     reorder,
@@ -215,6 +228,28 @@ export default function App() {
   }
   const toggleSplitRef = useRef(toggleSplit);
   toggleSplitRef.current = toggleSplit;
+
+  // Right-click → "Open subfolders as sessions…": read the session's folder, then
+  // let the user choose in a dialog. Nothing is created here. Folders a session
+  // is already in are left out (see `subfolderTargets`), judged against the
+  // sessions as they are when the listing comes back, not when it was asked for.
+  function requestOpenSubfolders(parent: string, afterId: string) {
+    const ask = ++subfoldersAsk.current;
+    listDir(parent)
+      .then((listing) => {
+        if (ask !== subfoldersAsk.current) return; // asked again since: that one wins
+        const folders = subfolderTargets(
+          listing.entries,
+          sessionsRef.current.map((s) => s.cwd ?? s.startCwd)
+        );
+        setSubfolders({ parent, afterId, folders });
+      })
+      .catch((e) => {
+        if (ask !== subfoldersAsk.current) return;
+        // Say why (a folder that has gone, no permission), not "no subfolders".
+        setSubfolders({ parent, afterId, folders: [], error: String(e).replace(/^Error:\s*/, "") });
+      });
+  }
 
   // Closing always goes through the confirmation modal.
   function requestClose(id: string) {
@@ -522,6 +557,7 @@ export default function App() {
           onRename={rename}
           onOpenSettings={() => setSettingsOpen(true)}
           onCreateIn={(cwd, afterId) => create(cwd, true, afterId)}
+          onOpenSubfolders={requestOpenSubfolders}
           onSplitWith={splitWith}
           onUnsplit={unpairSession}
           onCloseOthers={(id) => setConfirmCloseOthers(id)}
@@ -595,6 +631,8 @@ export default function App() {
                   resumeAgent={s.resumeAgent}
                   resumeSessionId={s.resumeSessionId}
                   onResumeConsumed={clearResume}
+                  startAgent={s.startAgent}
+                  onStartConsumed={clearStart}
                 />
               </div>
             );
@@ -707,6 +745,26 @@ export default function App() {
             setConfirmClose(null);
             focusTerminal();
             sound.closeSession();
+          }}
+        />
+      )}
+      {subfolders && (
+        <SubfoldersModal
+          parent={subfolders.parent}
+          folders={subfolders.folders}
+          error={subfolders.error}
+          onCancel={() => {
+            setSubfolders(null);
+            focusTerminal();
+          }}
+          onOpen={(chosen, agent) => {
+            createMany(
+              chosen.map((f) => ({ cwd: f.path, name: f.name, startAgent: agent ?? undefined })),
+              subfolders.afterId
+            );
+            setSubfolders(null);
+            focusTerminal();
+            sound.create(); // after the action, like every other sound here
           }}
         />
       )}

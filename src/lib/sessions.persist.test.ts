@@ -166,3 +166,100 @@ describe("session layout save → load", () => {
     ).toBeUndefined();
   });
 });
+
+// "Open subfolders as sessions". A pane starts its shell only when first shown,
+// so these sessions can sit unopened for days and across relaunches. Everything
+// they need has to be in the saved layout from the moment they are created.
+describe("sessions opened from subfolders", () => {
+  const specs = [
+    { cwd: "/dev/one", name: "one", startAgent: "claude" as const },
+    { cwd: "/dev/two", name: "two", startAgent: "claude" as const },
+  ];
+
+  it("land in order right below the session they were asked from, without taking focus", () => {
+    const { result } = renderHook(() => useSessions());
+    const first = sessionsOf(result.current.items)[0].id;
+    let last = "";
+    act(() => {
+      last = result.current.create("/elsewhere", false);
+    });
+    let made: string[] = [];
+    act(() => {
+      made = result.current.createMany(specs, first);
+    });
+    expect(result.current.items.map((i) => i.id)).toEqual([first, ...made, last]);
+    expect(result.current.activeId).toBe(first);
+    expect(sessionsOf(result.current.items).slice(1, 3)).toMatchObject([
+      { custom: "one", cwd: "/dev/one", startCwd: "/dev/one", startAgent: "claude" },
+      { custom: "two", cwd: "/dev/two", startCwd: "/dev/two", startAgent: "claude" },
+    ]);
+  });
+
+  it("go to the end when that session has gone, and nowhere when there are none", () => {
+    const { result } = renderHook(() => useSessions());
+    const before = result.current.items;
+    act(() => {
+      expect(result.current.createMany([], "whatever")).toEqual([]);
+    });
+    expect(result.current.items).toBe(before); // no render for nothing
+    act(() => {
+      result.current.createMany(specs, "closed-meanwhile");
+    });
+    expect(sessionsOf(result.current.items).map((s) => s.custom)).toEqual([undefined, "one", "two"]);
+  });
+
+  // The regression this guards: only `cwd` is saved, and a session that never
+  // had a shell has none to report, so it came back in the default folder.
+  it("come back after a relaunch in their folder, still due their agent", () => {
+    const first = renderHook(() => useSessions());
+    act(() => {
+      first.result.current.createMany(specs);
+    });
+    first.unmount();
+
+    expect(load().sessions.slice(1)).toMatchObject([
+      { custom: "one", cwd: "/dev/one", start: "claude" },
+      { custom: "two", cwd: "/dev/two", start: "claude" },
+    ]);
+    const restored = sessionsOf(renderHook(() => useSessions()).result.current.items);
+    expect(restored.slice(1)).toMatchObject([
+      { custom: "one", startCwd: "/dev/one", startAgent: "claude" },
+      { custom: "two", startCwd: "/dev/two", startAgent: "claude" },
+    ]);
+  });
+
+  it("stop being due it the moment the pane takes it, for good", () => {
+    const first = renderHook(() => useSessions());
+    let made: string[] = [];
+    act(() => {
+      made = first.result.current.createMany(specs);
+    });
+    act(() => first.result.current.clearStart(made[0]));
+    expect(sessionsOf(first.result.current.items)[1].startAgent).toBeUndefined();
+    first.unmount();
+
+    expect(load().sessions[1].start).toBeUndefined();
+    const restored = sessionsOf(renderHook(() => useSessions()).result.current.items);
+    expect(restored[1].startAgent).toBeUndefined();
+    expect(restored[2].startAgent).toBe("claude"); // the other one is untouched
+  });
+
+  // This value is typed into a shell with Enter and nobody clicking, so the
+  // allowlist has to hold at the read: a hand-edited or future save must not
+  // turn into a command.
+  it("never restore a start that is not an agent this build knows", () => {
+    save({
+      sessions: [
+        { id: "a", name: "Session 1", cwd: "/x", start: "rm -rf ~" },
+        { id: "b", name: "Session 2", cwd: "/y", start: "vim" },
+        { id: "c", name: "Session 3", cwd: "/z", start: "codex" },
+      ],
+      activeId: "a",
+      nextNum: 4,
+    });
+    const [a, b, c] = sessionsOf(renderHook(() => useSessions()).result.current.items);
+    expect(a.startAgent).toBeUndefined();
+    expect(b.startAgent).toBeUndefined();
+    expect(c.startAgent).toBe("codex");
+  });
+});

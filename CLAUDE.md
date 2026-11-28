@@ -165,6 +165,26 @@ read it before changing that mechanism.
   fire from inside xterm's model update). Fixed upstream in addon-webgl 0.20.0 by
   making the counter globally monotonic — drop this when that ships stable.
   Pinned by the four atlas re-sync tests in `TerminalPane.test.tsx`.
+- **An agent that starts by itself is typed once, into the session's FIRST
+  shell, and only in the folder it was opened for** (`startAgent`, set by "Open
+  subfolders as sessions"; `armStart` in the mount effect). Three ways it goes
+  wrong, each designed against. (1) `spawn` is also the restart path, so
+  anything keyed on "a shell just started" starts the agent again in a pane
+  revived after its shell died: it is gated on the first spawn, and the session
+  is told at once (`onStartConsumed`), which is also what stops a remount (HMR,
+  ErrorBoundary "Try again") repeating it. (2) A folder deleted since does NOT
+  fail `pty_spawn`: portable-pty quietly falls back to the home folder
+  (`as_command` in its cmdbuilder, unix and Windows alike), so the folder is
+  listed first and a missing one types nothing, rather than starting an agent
+  in `~`. (3) Typed before a unix shell's line editor is up, the tty driver
+  echoes the text and the shell shows it again, so the command appears twice.
+  It is typed once the start-up output has paused (`START_SETTLE_MS`), with a
+  long stop (`START_MAX_WAIT_MS`); a key pressed meanwhile goes in behind it.
+  The name comes from the resume allowlist and nowhere else (`startCommand`):
+  it is typed with Enter and nobody clicking, and it sits in storage across
+  relaunches, because a pane starts its shell only when first shown. Pinned by
+  "an agent that starts by itself" in `TerminalPane.test.tsx` and "sessions
+  opened from subfolders" in `sessions.persist.test.ts`.
 
 ## CSS (`src/App.css`) — these overrides are load-bearing
 

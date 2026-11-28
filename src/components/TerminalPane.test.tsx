@@ -18,6 +18,9 @@ type LinkProvider = { provideLinks(y: number, cb: (links?: TermLink[]) => void):
 let provider: LinkProvider | null = null;
 // What the pane subscribed to xterm's title event with, so a test can fire it.
 let titleChanged: ((title: string) => void) | null = null;
+// …and to its key event: a real key press, as opposed to anything else that
+// reaches the shell through onData.
+let keyPressed: (() => void) | null = null;
 
 // The link provider reads the BUFFER, not one string: a long path wraps and has
 // to be rejoined across rows, so the fake buffer has to be able to wrap. Rows
@@ -118,6 +121,10 @@ vi.mock("@xterm/xterm", () => {
     onResize() {
       return { dispose: () => {} };
     }
+    onKey(cb: () => void) {
+      keyPressed = cb;
+      return { dispose: () => {} };
+    }
   }
   return { Terminal: FakeTerminal };
 });
@@ -148,8 +155,11 @@ vi.mock("@tauri-apps/api/core", () => ({
     onmessage: unknown = null;
   },
 }));
+// Whether a folder "is there" is asked through listDir; a test can make it not be.
+const listDir = vi.fn((..._args: unknown[]) => Promise.resolve({ entries: [] }));
 vi.mock("../lib/api", () => ({
   getRoot: () => Promise.resolve("/repo"),
+  listDir: (...args: unknown[]) => listDir(...args),
   revealPath: () => Promise.resolve(),
   openUrl: () => Promise.resolve(),
 }));
@@ -157,6 +167,7 @@ vi.mock("../lib/sound", () => ({ exit: () => {}, send: () => {} }));
 
 import TerminalPane from "./TerminalPane";
 import { SettingsProvider } from "../lib/settings";
+import { Terminal } from "@xterm/xterm";
 
 const noop = () => {};
 const props = {
@@ -175,6 +186,7 @@ const props = {
   onToggleSplit: noop,
   onCloseSession: noop,
   onResumeConsumed: noop,
+  onStartConsumed: noop,
 };
 
 const spawns = () => invoke.mock.calls.filter((c) => c[0] === "pty_spawn");
@@ -555,5 +567,224 @@ describe("terminal title", () => {
 
   it("still strips control characters from, and caps, a title a program chose", async () => {
     expect(await named(`build\u0007 ${"x".repeat(200)}`)).toEqual(["s1", `build ${"x".repeat(114)}`]);
+  });
+});
+
+// "Open subfolders as sessions" gives a session an agent to start by itself.
+// The pane types the agent's name into the session's FIRST shell, once, when
+// that shell's start-up output has paused, and only if the shell really is in
+// the folder the session was opened for.
+describe("an agent that starts by itself", () => {
+  const FOLDER = "C:\\Coding\\exp1";
+  type Chan = { onmessage: ((m: { event: string; data: string | number }) => void) | null };
+  // What the pane listens to xterm's onData with: everything the terminal sends
+  // towards the shell. In a pane whose shell has died, that is what restarts it.
+  let dataSent: ((data: string) => void) | null = null;
+  let onData: { mockRestore: () => void };
+
+  beforeEach(() => {
+    dataSent = null;
+    onData = vi.spyOn(Terminal.prototype, "onData").mockImplementation((listener) => {
+      dataSent = listener;
+      return { dispose: () => {} };
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    invoke.mockReset();
+    invoke.mockImplementation(() => Promise.resolve());
+    listDir.mockReset();
+    listDir.mockImplementation(() => Promise.resolve({ entries: [] }));
+    terminals.length = 0;
+    keyPressed = null;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    onData.mockRestore();
+    invoke.mockReset();
+    invoke.mockImplementation(() => Promise.resolve());
+  });
+
+  const pane = (extra: Record<string, unknown> = {}) => (
+    <SettingsProvider>
+      <TerminalPane
+        {...props}
+        visible
+        startCwd={FOLDER}
+        currentCwd={FOLDER}
+        startAgent="claude"
+        {...extra}
+      />
+    </SettingsProvider>
+  );
+  /** Everything typed into the shell so far. */
+  const typed = () =>
+    invoke.mock.calls.filter((c) => c[0] === "pty_write").map((c) => (c[1] as { data: string }).data);
+  /** The channel of the most recent spawn: the shell's voice. */
+  const shell = () => (spawns()[spawns().length - 1][1] as { onEvent: Chan }).onEvent;
+  const says = async (text = "PS C:\\Coding\\exp1> ") => {
+    await act(async () => shell().onmessage?.({ event: "output", data: btoa(text) }));
+  };
+  const wait = async (ms: number) => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  };
+  /** Mount, let the first spawn and the folder check finish. */
+  const open = async (extra: Record<string, unknown> = {}) => {
+    const view = render(pane(extra));
+    await flushFrame();
+    await wait(0);
+    return view;
+  };
+
+  it("types the agent's name, with Enter, once the shell's output has paused", async () => {
+    const onStartConsumed = vi.fn();
+    await open({ onStartConsumed });
+    expect(spawns()).toHaveLength(1);
+    // The session is told as soon as the pane takes it, not when it is typed.
+    expect(onStartConsumed).toHaveBeenCalledWith("s1");
+    expect(listDir).toHaveBeenCalledWith(FOLDER);
+
+    await says();
+    await wait(399);
+    expect(typed()).toEqual([]); // still within the pause
+    await wait(1);
+    expect(typed()).toEqual(["claude\r"]);
+
+    await wait(10_000);
+    expect(typed()).toEqual(["claude\r"]); // the long-stop timer did not type it again
+  });
+
+  // The prompt is the LAST thing a shell prints while starting. Output that is
+  // still coming means it is not there yet.
+  it("waits for the output to stop, not for the first of it", async () => {
+    await open();
+    await says("Loading personal and system profiles took 912ms.\r\n");
+    await wait(300);
+    await says();
+    await wait(300);
+    expect(typed()).toEqual([]);
+    await wait(100);
+    expect(typed()).toEqual(["claude\r"]);
+  });
+
+  it("types it anyway after a few seconds of a shell that prints nothing", async () => {
+    await open();
+    await wait(3999);
+    expect(typed()).toEqual([]);
+    await wait(1);
+    expect(typed()).toEqual(["claude\r"]);
+  });
+
+  it("…or of one that never stops printing", async () => {
+    await open();
+    for (let t = 0; t < 4000; t += 200) {
+      await says(".");
+      await wait(200);
+    }
+    expect(typed()).toEqual(["claude\r"]);
+  });
+
+  // Output can beat the reply to pty_spawn (they travel separately). It still
+  // counts as the shell having spoken.
+  it("counts output that arrived before the spawn was confirmed", async () => {
+    let confirm: () => void = () => {};
+    invoke.mockImplementation((cmd: unknown) =>
+      cmd === "pty_spawn" ? new Promise<void>((r) => (confirm = r)) : Promise.resolve()
+    );
+    render(pane());
+    await flushFrame();
+    await says();
+    await wait(1000);
+    expect(typed()).toEqual([]); // not armed: the spawn is not confirmed yet
+    await act(async () => confirm());
+    await wait(400);
+    expect(typed()).toEqual(["claude\r"]);
+  });
+
+  it("lets a key pressed meanwhile go in behind it, not in front", async () => {
+    await open();
+    await says();
+    await wait(100);
+    await act(async () => keyPressed?.());
+    expect(typed()).toEqual(["claude\r"]);
+    await wait(10_000);
+    expect(typed()).toEqual(["claude\r"]);
+  });
+
+  // A folder that has gone does not fail the spawn: the shell quietly opens in
+  // the home folder instead. An agent must not be started there.
+  it("types nothing when the folder is no longer there", async () => {
+    listDir.mockImplementation(() => Promise.reject("The system cannot find the path specified."));
+    const onStartConsumed = vi.fn();
+    await open({ onStartConsumed });
+    await says();
+    await wait(10_000);
+    expect(typed()).toEqual([]);
+    expect(onStartConsumed).toHaveBeenCalledWith("s1"); // and it will not be tried again
+  });
+
+  it("types nothing when the shell would not start", async () => {
+    invoke.mockImplementation((cmd: unknown) =>
+      cmd === "pty_spawn" ? Promise.reject("no shell") : Promise.resolve()
+    );
+    await open();
+    await wait(10_000);
+    expect(typed()).toEqual([]);
+  });
+
+  it("types nothing for a session opened without a folder of its own", async () => {
+    await open({ startCwd: undefined, currentCwd: undefined });
+    await says();
+    await wait(10_000);
+    expect(typed()).toEqual([]);
+  });
+
+  // Whatever is in storage, only an agent on the allowlist is ever typed.
+  it("types nothing for a name that is not a known agent", async () => {
+    const onStartConsumed = vi.fn();
+    await open({ startAgent: "rm -rf ~", onStartConsumed });
+    await says();
+    await wait(10_000);
+    expect(typed()).toEqual([]);
+    expect(listDir).not.toHaveBeenCalled();
+    expect(onStartConsumed).not.toHaveBeenCalled();
+  });
+
+  it("drops it when the shell dies first, and does not hand it to the next shell", async () => {
+    await open();
+    await says();
+    await wait(100);
+    await act(async () => shell().onmessage?.({ event: "exit", data: -1 }));
+    await wait(10_000);
+    expect(typed()).toEqual([]);
+
+    // Any key restarts a dead pane. The prop still says "claude" here (this
+    // test's parent never re-renders); even so the second shell is not the
+    // first one, and gets nothing.
+    await act(async () => dataSent?.("x"));
+    await wait(0);
+    expect(spawns()).toHaveLength(2);
+    await says();
+    await wait(10_000);
+    expect(typed()).toEqual([]);
+  });
+
+  it("types nothing into a pane that was closed while it waited", async () => {
+    const view = await open();
+    await says();
+    await wait(100);
+    view.unmount();
+    await wait(10_000);
+    expect(typed()).toEqual([]);
+  });
+
+  it("does nothing at all for an ordinary session", async () => {
+    const onStartConsumed = vi.fn();
+    await open({ startAgent: undefined, onStartConsumed });
+    await says();
+    await wait(10_000);
+    expect(typed()).toEqual([]);
+    expect(listDir).not.toHaveBeenCalled();
+    expect(onStartConsumed).not.toHaveBeenCalled();
   });
 });
