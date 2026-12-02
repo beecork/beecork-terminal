@@ -19,6 +19,7 @@ import {
   displayName,
   splitLayout,
   isResumableAgent,
+  sameFolder,
   subfolderTargets,
   type Session,
 } from "./lib/sessions";
@@ -467,9 +468,11 @@ export default function App() {
   }, [activeName]);
 
   // The override survives only while the terminal hasn't moved and you haven't
-  // switched tabs; otherwise the browser follows the terminal as usual.
+  // switched tabs; otherwise the browser follows the terminal as usual. "Moved"
+  // by folder, not by spelling: the first status poll reports the same folder
+  // with a trailing separator on Windows, which used to end the override at once.
   const browseCwd =
-    browse && browse.againstCwd === terminalCwd && browse.sessionId === activeId
+    browse && sameFolder(browse.againstCwd, terminalCwd) && browse.sessionId === activeId
       ? browse.dir
       : null;
 
