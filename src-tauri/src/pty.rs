@@ -202,6 +202,16 @@ pub fn kill_by_owner(state: &PtyState, label: &str) {
     }
 }
 
+/// Why a shell would not start, without the command line. portable-pty's
+/// message quotes the whole of it — for PowerShell that is the prompt hook, a
+/// paragraph of script — and when every candidate fails the pane would print it
+/// once per candidate. The reason is what follows.
+fn spawn_failure(message: &str) -> &str {
+    message
+        .rsplit_once("` failed: ")
+        .map_or(message, |(_, reason)| reason)
+}
+
 /// The command line and environment for one shell session in `dir`.
 fn shell_command(program: &str, dir: &str) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(program);
@@ -338,7 +348,7 @@ pub fn pty_spawn(
                 started = Some((program, child));
                 break;
             }
-            Err(e) => failures.push(format!("{program}: {e}")),
+            Err(e) => failures.push(format!("{program}: {}", spawn_failure(&e.to_string()))),
         }
     }
     drop(pair.slave);
@@ -981,7 +991,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
 
-        let shells: Vec<String> = crate::shell::default_candidates()
+        let shells: Vec<String> = crate::shell::resolved_default_candidates()
             .iter()
             .filter(|p| super::shell_kind(p) == super::ShellKind::PowerShell)
             .cloned()
@@ -1066,15 +1076,27 @@ mod tests {
                  @($s | Where-Object { $_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined' }).Count + \
                  '=' + ($s | Where-Object { $_.Scope -eq 'Process' }).ExecutionPolicy + '=END'\r",
             );
-            assert!(wait_for("=END"), "{program}: no policy report");
-            let text = out.lock().unwrap().clone();
-            let report = text
-                .match_indices("BCK-POL=")
-                .map(|(i, _)| &text[i + "BCK-POL=".len()..])
-                .find(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-                .and_then(|rest| rest.split("=END").next())
-                .unwrap_or_else(|| panic!("{program}: unreadable policy report"))
-                .to_string();
+            // Wait for the EVALUATED report. Its end marker alone proves nothing:
+            // it is in the typed echo, and PSReadLine also shows it in grey as a
+            // prediction once an earlier run has put this line in the history —
+            // which made this read a race that a second ConPTY test loses.
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let (text, report) = loop {
+                let text = out.lock().unwrap().clone();
+                let found = text
+                    .match_indices("BCK-POL=")
+                    .map(|(i, _)| &text[i + "BCK-POL=".len()..])
+                    .find(|rest| {
+                        rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains("=END")
+                    })
+                    .and_then(|rest| rest.split("=END").next())
+                    .map(str::to_string);
+                if let Some(report) = found {
+                    break (text, report);
+                }
+                assert!(Instant::now() < deadline, "{program}: no policy report:\n{text}");
+                std::thread::sleep(Duration::from_millis(100));
+            };
             let (set_scopes, process) = report.split_once('=').unwrap();
             if set_scopes == "0" {
                 assert_eq!(process, "RemoteSigned", "{program}: untouched default must be relaxed");
@@ -1099,6 +1121,165 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&start);
         }
+    }
+
+    // End-to-end proof of the hook's third promise (`shell::POWERSHELL_HOOK`),
+    // through a real ConPTY, for every PowerShell installed. The session starts
+    // 40 columns wide in a folder whose prompt is longer than that, so the
+    // prompt is drawn FOLDED; then the terminal becomes 200 columns wide, as
+    // when a small window is maximised. A command typed after that must sit at
+    // the end of the whole prompt. Without the hook's handler PSReadLine writes
+    // it at the column it remembered from the folded prompt, over the path — the
+    // row then reads `PS C:\Users\me\AppData\Lo'BCK' + '-ONE'…` (checked against
+    // a session started without the hook, PSReadLine 2.4.5 and 2.0.0).
+    // Twice per shell: a prompt ending mid-row, and one ending FLUSH with the
+    // right edge of the 40-column terminal, where the console holds the cursor
+    // on the prompt's last cell instead of after it. The folder name is padded
+    // to make each length on purpose — the flush one first turned up by chance,
+    // whenever the test's process id had four digits.
+    // The row is read back from the console's own screen buffer, not from the
+    // escape stream, so the test does not depend on how ConPTY encodes it.
+    // Windows-only: CI's Windows job only type-checks it, so run it locally.
+    #[cfg(windows)]
+    #[test]
+    fn a_folded_powershell_prompt_survives_being_widened() {
+        use portable_pty::{native_pty_system, PtySize};
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let shells: Vec<String> = crate::shell::resolved_default_candidates()
+            .iter()
+            .filter(|p| super::shell_kind(p) == super::ShellKind::PowerShell)
+            .cloned()
+            .collect();
+        assert!(!shells.is_empty(), "Windows PowerShell ships with Windows");
+
+        // `rest`: how many cells of the prompt's last row are used at 40 columns.
+        for (program, rest) in shells.iter().flat_map(|p| [(p, 20usize), (p, 0)]) {
+            let base = format!(
+                "beecork-ps-fold-{}-{}-",
+                std::process::id(),
+                super::basename(program)
+            );
+            // The prompt is `PS ` + the folder + `> `.
+            let cells = std::env::temp_dir().join(&base).to_string_lossy().chars().count() + 5;
+            let name = format!("{base}{}", "x".repeat((rest + 40 - cells % 40) % 40));
+            let start = std::env::temp_dir().join(&name);
+            std::fs::create_dir_all(&start).unwrap();
+            let size = |cols| PtySize { rows: 30, cols, pixel_width: 0, pixel_height: 0 };
+
+            let pair = native_pty_system().openpty(size(40)).unwrap();
+            let mut cmd = super::shell_command(program, &start.to_string_lossy());
+            cmd.env_remove("PSExecutionPolicyPreference");
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let out = Arc::new(Mutex::new(String::new()));
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let sink = Arc::clone(&out);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    sink.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            });
+            let mut writer = pair.master.take_writer().unwrap();
+            let mut send = |line: &str| {
+                writer.write_all(line.as_bytes()).unwrap();
+                writer.flush().unwrap();
+            };
+            // Markers are built by concatenation so the typed echo never matches.
+            let wait_for = |needle: &str| {
+                let deadline = Instant::now() + Duration::from_secs(45);
+                while Instant::now() < deadline {
+                    if out.lock().unwrap().contains(needle) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                false
+            };
+
+            // The prompt that follows this command is drawn at 40 columns: folded.
+            // (And keep the rest of this session out of the user's history file.)
+            send(
+                "try { Set-PSReadLineOption -HistorySaveStyle SaveNothing } catch { }; \
+                 'BCK' + '-READY'\r",
+            );
+            assert!(wait_for("BCK-READY"), "{program} never became ready");
+            std::thread::sleep(Duration::from_millis(1000));
+
+            pair.master.resize(size(200)).unwrap();
+            // Several of PSReadLine's 300 ms idle ticks.
+            std::thread::sleep(Duration::from_millis(2000));
+
+            send("'BCK' + '-ONE'\r");
+            assert!(wait_for("BCK-ONE"), "{program}: the command after the resize never ran");
+
+            // The row that command was typed on, as the console holds it; and
+            // whether the handler shows up among the session's jobs/subscribers.
+            send(
+                "$r = $Host.UI.RawUI; $w = $r.BufferSize.Width; 'BCK' + '-ROW=' + \
+                 ((0..$r.CursorPosition.Y | ForEach-Object { -join ($r.GetBufferContents(\
+                 (New-Object System.Management.Automation.Host.Rectangle 0, $_, ($w - 1), $_)) | \
+                 ForEach-Object { $_.Character }) } | Where-Object { $_ -like '*-ONE''*' } | \
+                 Select-Object -First 1) -replace '\\s+$', '') + '=SEEN=' + \
+                 @(Get-Job).Count + '/' + @(Get-EventSubscriber).Count + '=END'\r",
+            );
+            // Wait for the EVALUATED report. Its end marker alone proves nothing:
+            // it is in the typed echo, and PSReadLine also shows it in grey as a
+            // prediction once an earlier run has put this line in the history.
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let (text, report) = loop {
+                let text = out.lock().unwrap().clone();
+                let found = text
+                    .match_indices("BCK-ROW=")
+                    .map(|(i, _)| &text[i + "BCK-ROW=".len()..])
+                    .find(|rest| rest.starts_with("PS ") && rest.contains("=END"))
+                    .and_then(|rest| rest.split("=END").next())
+                    .map(str::to_string);
+                if let Some(report) = found {
+                    break (text, report);
+                }
+                assert!(Instant::now() < deadline, "{program}: no report:\n{text}");
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            let (row, seen) = report.split_once("=SEEN=").unwrap();
+            assert!(
+                row.ends_with(&format!("{name}> 'BCK' + '-ONE'")),
+                "{program}, prompt ending at cell {rest} of 40: typed text must follow \
+                 the WHOLE prompt, got: {row}"
+            );
+            assert_eq!(seen, "0/0", "{program}: the handler must stay out of Get-Job");
+            assert!(
+                !text.contains("CategoryInfo"),
+                "{program}: the hook printed an error:\n{text}"
+            );
+
+            let _ = child.kill();
+            let _ = child.wait();
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(&start).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    #[test]
+    fn a_spawn_failure_is_reported_without_the_command_line() {
+        let long = "CreateProcessW `\"C:\\\\x\\\\pwsh.exe\" \"-NoExit\" \"-Command\" \"if (...) { ... }\"` in cwd `Some(\"C:\\\\Users\")` failed: The system cannot find the file specified. (os error 2)";
+        assert_eq!(
+            super::spawn_failure(long),
+            "The system cannot find the file specified. (os error 2)"
+        );
+        // Anything in another shape is passed through whole.
+        assert_eq!(super::spawn_failure("No such file or directory"), "No such file or directory");
     }
 
     #[test]
