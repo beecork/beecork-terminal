@@ -41,6 +41,9 @@ interface Props {
   onOpenSettings: () => void;
   /** new session started in a specific folder (right-click → "New session here") */
   onCreateIn: (cwd: string | undefined, afterId: string) => void;
+  /** offer one new session per subfolder of `cwd`, below `afterId` (right-click →
+   *  "Open subfolders as sessions…"; the caller asks before creating any) */
+  onOpenSubfolders: (cwd: string, afterId: string) => void;
   /** pair this session with the active one in split view */
   onSplitWith: (id: string) => void;
   /** dissolve this session's split pair */
@@ -80,6 +83,7 @@ export default function SessionRail({
   onRename,
   onOpenSettings,
   onCreateIn,
+  onOpenSubfolders,
   onSplitWith,
   onUnsplit,
   onCloseOthers,
@@ -160,6 +164,11 @@ export default function SessionRail({
     const isActive = s.id === activeId;
     const items: MenuEntry[] = [
       { label: "New session here", onSelect: () => onCreateIn(s.cwd, s.id) },
+      {
+        label: "Open subfolders as sessions…",
+        disabled: !s.cwd,
+        onSelect: () => s.cwd && onOpenSubfolders(s.cwd, s.id),
+      },
       {
         label: "Rename",
         onSelect: () => {

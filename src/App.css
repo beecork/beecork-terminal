@@ -1823,21 +1823,21 @@ html[data-resizing] body * {
    so `:root` matches nothing and the rule quietly never applies — the bar is
    drawn but no longer answers the pointer. */
 html[data-classic-scrollbars]
-  :is(.rail-list, .modal-body, .pane-menu, .media-body, .crash-msg)::-webkit-scrollbar {
+  :is(.rail-list, .modal-body, .pane-menu, .media-body, .crash-msg, .subfolder-list)::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 html[data-classic-scrollbars]
-  :is(.rail-list, .modal-body, .pane-menu, .media-body, .crash-msg)::-webkit-scrollbar-thumb {
+  :is(.rail-list, .modal-body, .pane-menu, .media-body, .crash-msg, .subfolder-list)::-webkit-scrollbar-thumb {
   background: var(--scroll-thumb);
   border-radius: 4px;
 }
 html[data-classic-scrollbars]
-  :is(.rail-list, .modal-body, .pane-menu, .media-body, .crash-msg)::-webkit-scrollbar-thumb:hover {
+  :is(.rail-list, .modal-body, .pane-menu, .media-body, .crash-msg, .subfolder-list)::-webkit-scrollbar-thumb:hover {
   background: var(--scroll-thumb-hover);
 }
 html[data-classic-scrollbars]
-  :is(.rail-list, .modal-body, .pane-menu, .media-body, .crash-msg)::-webkit-scrollbar-thumb:active {
+  :is(.rail-list, .modal-body, .pane-menu, .media-body, .crash-msg, .subfolder-list)::-webkit-scrollbar-thumb:active {
   background: var(--scroll-thumb-active);
 }
 /* The terminal's scrollbar is xterm 6's own (a themed .xterm-scrollable-element
@@ -1968,4 +1968,58 @@ html[data-classic-scrollbars]
 }
 .modal.confirm .modal-error {
   margin-top: 10px; /* .modal.confirm .modal-body zeroes the body gap */
+}
+
+/* ---- "Open subfolders as sessions": the folder pick-list ---- */
+/* Its own scroll box, so a folder of fifty projects cannot push the choice
+   under it out of sight. It gets its rows once and they never change height,
+   so it reserves no gutter (same case as `.pane-menu`); it IS named in the
+   classic-scrollbar list above, or on Windows it would draw the white bar.
+   The height gives way to a short window by exactly what the rest of the
+   dialog needs (264px: header, the two labels, the choice, the buttons and the
+   modal's own margin), so the body around it never has to scroll as well: at
+   the 400px minimum a share of the height (40vh) left two bars side by side. */
+.subfolder-list {
+  max-height: min(264px, calc(100vh - 264px));
+  overflow-y: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.subfolder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.subfolder-row:hover {
+  background: var(--hover);
+}
+/* a long folder name is cut, never wrapped: the row's title holds the path */
+.subfolder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* "All" stays put while the folders scroll under it */
+.subfolder-all {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+}
+.subfolder-all:hover {
+  background: var(--bg);
+  color: var(--fg);
+}
+/* Nothing ticked: the button must LOOK unavailable. (Scoped here on purpose:
+   `.btn` has no disabled look, and the other dialogs are not this change's.) */
+.modal.subfolders .btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  filter: none;
 }

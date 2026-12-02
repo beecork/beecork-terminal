@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { SearchAddon } from "@xterm/addon-search";
 import { invoke, Channel } from "@tauri-apps/api/core";
-import { getRoot, revealPath, openUrl, type PtyEvent } from "../lib/api";
+import { getRoot, listDir, revealPath, openUrl, type PtyEvent } from "../lib/api";
 import {
   useSettings,
   zoomFont,
@@ -23,7 +23,7 @@ import {
   splitFileLine,
   parseOsc7,
 } from "../lib/paths";
-import { nameFromTitle, resumeCommand } from "../lib/sessions";
+import { nameFromTitle, resumeCommand, startCommand } from "../lib/sessions";
 import { useContextMenu } from "../lib/useContextMenu";
 import { copyText, readText } from "../lib/clipboard";
 import { clipboardKeyAction } from "../lib/termKeys";
@@ -69,6 +69,21 @@ function resetStuckModes(term: Terminal) {
   if (term.buffer.active.type === "alternate") term.write("\x1b[?1049l");
   term.write(STUCK_MODE_RESET);
 }
+
+/** "Open subfolders as sessions" starts an agent in a new session by typing its
+ *  name into the shell. That runs whenever it is typed; WHEN only decides how it
+ *  looks. Before a unix shell's line editor is up, the terminal driver echoes
+ *  the text itself and the shell shows it again at its prompt: the command
+ *  appears twice, once above the prompt (measured in bash). So it is typed once
+ *  the shell's start-up output has paused this long, which is when the prompt
+ *  is most likely drawn. On Windows the wait decides nothing: the first output
+ *  is the console's own, the shell is usually still loading when this fires,
+ *  and ConPTY echoes nothing early, so the name shows once, at the prompt
+ *  (measured in PowerShell 7, Windows PowerShell 5.1 and cmd). */
+const START_SETTLE_MS = 400;
+/** …and after this long whatever the output did. A shell that prints nothing,
+ *  or never stops printing, must not swallow the start. */
+const START_MAX_WAIT_MS = 4000;
 
 /** How long after a pane reappears to repaint it a second time. Long enough to
  *  be a different compositing pass than the first, short enough that a pane that
@@ -209,6 +224,12 @@ interface Props {
   resumeSessionId?: string;
   /** called when the resume offer is used or dismissed (they started typing) */
   onResumeConsumed: (id: string) => void;
+  /** an agent to start by itself when this pane's shell first comes up (see
+   *  `startAgent` in sessions.ts) */
+  startAgent?: string;
+  /** called when the pane takes that start: from then on it is the pane's to
+   *  type or to drop, and the session must not offer it again */
+  onStartConsumed: (id: string) => void;
 }
 
 export default function TerminalPane({
@@ -233,6 +254,8 @@ export default function TerminalPane({
   resumeAgent,
   resumeSessionId,
   onResumeConsumed,
+  startAgent,
+  onStartConsumed,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   // xterm mounts into this inner element. Its inset from the host edges (see the
@@ -249,6 +272,9 @@ export default function TerminalPane({
   activeRef.current = active;
   const resumeRef = useRef(resumeAgent);
   resumeRef.current = resumeAgent;
+  // Read inside `spawn`, which is built once in the mount effect: hence a ref.
+  const startRef = useRef(startAgent);
+  startRef.current = startAgent;
   // Revive a pane whose shell exited: restartRef re-spawns, exitedRef gates input.
   const restartRef = useRef<(() => void) | null>(null);
   const exitedRef = useRef(false);
@@ -279,8 +305,8 @@ export default function TerminalPane({
   lookRef.current = { theme, settings };
 
   // Callbacks captured in refs so the mount effect always sees current ones.
-  const cbRef = useRef({ onOpenPath, onBell, onSeen, onTitle, onCwd, onStatusHint, onActivity, onResumeConsumed });
-  cbRef.current = { onOpenPath, onBell, onSeen, onTitle, onCwd, onStatusHint, onActivity, onResumeConsumed };
+  const cbRef = useRef({ onOpenPath, onBell, onSeen, onTitle, onCwd, onStatusHint, onActivity, onResumeConsumed, onStartConsumed });
+  cbRef.current = { onOpenPath, onBell, onSeen, onTitle, onCwd, onStatusHint, onActivity, onResumeConsumed, onStartConsumed };
 
   // Has this pane ever been on screen? Gates building the xterm at all.
   //
@@ -758,16 +784,51 @@ export default function TerminalPane({
       },
     });
 
+    // An agent that starts by itself ("Open subfolders as sessions"). The
+    // session asks for one (`startAgent`); this pane takes it on its FIRST spawn
+    // and owns it from then on. `startLine` is the text still waiting to be
+    // typed, null once it has been typed or dropped: at most once, and only into
+    // a shell sitting in the folder the session was opened for.
+    let spawnSeq = 0;
+    let startLine: string | null = null;
+    let startSawOutput = false;
+    let startSettle: ReturnType<typeof setTimeout> | undefined;
+    let startLimit: ReturnType<typeof setTimeout> | undefined;
+    const dropStart = () => {
+      clearTimeout(startSettle);
+      clearTimeout(startLimit);
+      startLine = null;
+    };
+    // `\r`, not `\n`: the only submit byte Windows ConPTY accepts.
+    const typeStart = () => {
+      const line = startLine;
+      dropStart();
+      if (line) invoke("pty_write", { id: sessionId, data: line + "\r" }).catch(() => {});
+    };
+    // Every burst of output pushes the moment back (see START_SETTLE_MS).
+    const startAfterPause = () => {
+      clearTimeout(startSettle);
+      startSettle = setTimeout(typeStart, START_SETTLE_MS);
+    };
+    const armStart = (line: string) => {
+      startLine = line;
+      startLimit = setTimeout(typeStart, START_MAX_WAIT_MS);
+      if (startSawOutput) startAfterPause();
+    };
+
     // (Re)launch the shell for this pane. A fresh Channel each time, because the
     // previous reader thread ends when its child exits. onData/onResize below are
     // keyed by sessionId, so they keep working across a restart with no re-wiring.
     const spawn = () => {
       exitedRef.current = false;
+      const seq = ++spawnSeq;
       const channel = new Channel<PtyEvent>();
       channel.onmessage = (msg) => {
         if (disposed) return;
         if (msg.event === "output") {
           term.write(decodeBase64(msg.data));
+          startSawOutput = true;
+          if (startLine) startAfterPause();
           // Output = this session is actively working (drives the busy dot even
           // for TUI agents, which the OS foreground check can't see into).
           cbRef.current.onActivity(sessionId);
@@ -778,6 +839,8 @@ export default function TerminalPane({
           }
         } else if (msg.event === "exit") {
           exitedRef.current = true;
+          // The shell the agent was meant for is gone; the next one is not it.
+          dropStart();
           // Clear any DEC private modes the dying child left stuck on (mouse
           // tracking especially) BEFORE the banner and the next shell inherit
           // the pane — otherwise mouse moves echo as `\e[<35;…M` gibberish.
@@ -810,6 +873,25 @@ export default function TerminalPane({
           startCwd,
           lookRef.current.settings.defaultCwd,
         ].find((c): c is string => !!c && c !== badCwdRef.current) ?? null;
+      // The session's first shell is the only one that may be handed its agent,
+      // and the session is told at once (`onStartConsumed`), so neither a
+      // restart nor a remount (HMR, ErrorBoundary "Try again") can repeat it.
+      const start = seq === 1 ? startCommand(startRef.current) : null;
+      // And only in the folder the session was opened for. A folder that has
+      // gone since does not fail the spawn: portable-pty quietly starts the
+      // shell in the home folder instead, and an agent must not start THERE.
+      // So the folder is looked at, and the agent is typed only if it answers.
+      let inFolder: Promise<boolean> | null = null;
+      if (start) {
+        cbRef.current.onStartConsumed(sessionId);
+        inFolder =
+          cwd && cwd === startCwd
+            ? listDir(cwd).then(
+                () => true,
+                () => false
+              )
+            : Promise.resolve(false);
+      }
       invoke("pty_spawn", {
         id: sessionId,
         cwd,
@@ -822,6 +904,11 @@ export default function TerminalPane({
       })
         .then(() => {
           badCwdRef.current = null; // this directory works — stop skipping it
+          if (!start || !inFolder) return;
+          void inFolder.then((there) => {
+            // Not if this shell died, or the pane went, while we were looking.
+            if (there && !disposed && seq === spawnSeq && !exitedRef.current) armStart(start);
+          });
         })
         .catch((e) => {
           // A failed spawn (bad cwd, fd exhaustion, …) must not leave a silent
@@ -932,6 +1019,14 @@ export default function TerminalPane({
     const resizeSub = term.onResize(({ cols, rows }) =>
       invoke("pty_resize", { id: sessionId, cols, rows }).catch(() => {})
     );
+    // A key pressed while the agent's name is still waiting must not get in
+    // front of it: type the name now and let the key follow (xterm fires this
+    // before the key's own onData). `onKey`, not `onData`: only a real key press
+    // counts. onData also carries the terminal's replies to a shell that queries
+    // it while starting, and those would end the wait before the prompt is up.
+    const startKeySub = term.onKey(() => {
+      if (startLine) typeStart();
+    });
 
     // Coalesce size changes to one fit per frame — smooths continuous resizes
     // (dragging the panel divider) instead of thrashing the terminal each tick.
@@ -950,6 +1045,7 @@ export default function TerminalPane({
 
     return () => {
       disposed = true;
+      dropStart();
       clearTimeout(cwdHintTimer);
       clearTimeout(atlasResync);
       clearTimeout(keySelSettle);
@@ -963,6 +1059,7 @@ export default function TerminalPane({
       osc7.dispose();
       dataSub.dispose();
       resizeSub.dispose();
+      startKeySub.dispose();
       invoke("pty_kill", { id: sessionId }).catch(() => {});
       term.dispose();
       termRef.current = null;

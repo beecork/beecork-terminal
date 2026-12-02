@@ -63,6 +63,12 @@ export interface Session {
   /** the user's own colour marks — several at once, order-insensitive. Absent
    *  rather than `[]` when unmarked, so it costs nothing in storage. */
   marks?: Mark[];
+  /** an agent to start in this session BY ITSELF, once, when its shell first
+   *  comes up — set only by "Open subfolders as sessions", where the user chose
+   *  it in the dialog. Cleared the moment the pane takes it (see `spawn` in
+   *  TerminalPane). Persisted, because a pane starts its shell only when first
+   *  shown: a session not opened yet must keep its promise across a relaunch. */
+  startAgent?: StartAgent;
 }
 
 /** Toggle one mark on a session's set. Pure and order-preserving (marks render
@@ -135,6 +141,56 @@ export function resumeCommand(agent: string, sessionId?: string): string | null 
     codex: "codex resume",
   };
   return sessionId ? withId[agent](sessionId) : latest[agent];
+}
+
+/** The agents "Open subfolders as sessions" can start, in the order its dialog
+ *  offers them: an allowlist of its own (the resume one plus `agy`) —
+ *  the only names this app will ever type into a shell and press Enter on. */
+const STARTABLE = ["claude", "codex", "agy"] as const;
+export type StartAgent = (typeof STARTABLE)[number];
+export function isStartAgent(agent: string | undefined): agent is StartAgent {
+  return !!agent && (STARTABLE as readonly string[]).includes(agent);
+}
+/** Can be STARTED but not resumed: `agy` (Antigravity) has no resolver in the
+ *  backend, so it is deliberately absent from RESUMABLE. */
+export const START_AGENTS: readonly StartAgent[] = STARTABLE;
+
+/**
+ * The line that starts an agent from scratch, or `null` for anything not on the
+ * allowlist. Same rule as `resumeCommand`: the string is written to the pty
+ * with a trailing Enter, and here nobody even clicks first, so a stored value
+ * the allowlist does not know must come out as "type nothing".
+ */
+export function startCommand(agent: string | undefined): string | null {
+  if (!isStartAgent(agent)) return null;
+  const start: Record<StartAgent, string> = { claude: "claude", codex: "codex", agy: "agy" };
+  return start[agent];
+}
+
+/** One folder, however it was spelled: either separator, no trailing one, any
+ *  case. Case is ignored on every platform: Windows and a default macOS volume
+ *  do, and there a shell reports its folder in whatever case `cd` was typed
+ *  with. The price is on a case-sensitive volume, where a folder whose name
+ *  differs from an open session's ONLY by case is left out of the offer. */
+function folderKey(p: string): string {
+  return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+/**
+ * The subfolders "Open subfolders as sessions" offers, in listing order: real
+ * directories only (the listing does not follow links), no dot-folders, and
+ * none that a session is already sitting in — so asking twice, or asking from
+ * a folder some of whose projects are open, never offers a duplicate.
+ * `sessionFolders` is every session's folder; a session with none is skipped.
+ */
+export function subfolderTargets(
+  entries: { name: string; path: string; is_dir: boolean }[],
+  sessionFolders: (string | undefined)[]
+): { name: string; path: string }[] {
+  const open = new Set(sessionFolders.filter((c): c is string => !!c).map(folderKey));
+  return entries
+    .filter((e) => e.is_dir && !e.name.startsWith(".") && !open.has(folderKey(e.path)))
+    .map((e) => ({ name: e.name, path: e.path }));
 }
 
 /** The name a terminal title gives a session — "" when it gives none.
@@ -290,6 +346,9 @@ interface PersistedSession {
   agentSession?: string;
   /** the user's colour marks. Filtered through `isMark` on read. */
   marks?: string[];
+  /** an agent still waiting to be started in a session not opened yet (see
+   *  `startAgent`). Filtered through the allowlist on read. */
+  start?: string;
 }
 interface PersistedDivider {
   kind: "divider";
@@ -358,6 +417,9 @@ export function useSessions() {
           marks: s.marks?.filter(isMark).length ? s.marks.filter(isMark) : undefined,
           resumeAgent: isResumableAgent(s.agent) ? s.agent : undefined,
           resumeSessionId: isResumableAgent(s.agent) ? s.agentSession : undefined,
+          // And the same again: this one is typed with nobody clicking, so a
+          // stored name the allowlist does not know must never survive the read.
+          startAgent: isStartAgent(s.start) ? s.start : undefined,
         };
       });
       const first = items.find((i) => !isDivider(i)) as Session;
@@ -409,6 +471,7 @@ export function useSessions() {
                   : undefined,
                 agentSession: i.agentId ?? i.resumeSessionId,
                 marks: i.marks,
+                start: i.startAgent,
               }
         ),
         activeId,
@@ -430,6 +493,40 @@ export function useSessions() {
     if (activate) setActiveId(s.id);
     return s.id;
   }, []);
+
+  // Several sessions at once, one per folder, in order, right below `afterId`
+  // ("Open subfolders as sessions"). Nothing is activated: the user stays where
+  // they are, and each pane starts its shell when first shown, like any other.
+  //
+  // Each is named after its folder (`custom`): they exist to be told apart, and
+  // a terminal title would otherwise name them all after the agent. And each is
+  // given its `cwd` straight away, not only `startCwd`. Until a pane is shown no
+  // shell exists to report a folder, and the layout saves `cwd`, so without it
+  // a session not opened before a relaunch came back in the default folder.
+  const createMany = useCallback(
+    (
+      specs: { cwd: string; name: string; startAgent?: StartAgent }[],
+      afterId?: string
+    ): string[] => {
+      const made: Session[] = specs.map((sp) => ({
+        id: uid(),
+        name: `Session ${nextNum.current++}`,
+        custom: sp.name,
+        cwd: sp.cwd,
+        startCwd: sp.cwd,
+        startAgent: sp.startAgent,
+      }));
+      if (!made.length) return [];
+      setItems((prev) => {
+        const at = afterId ? prev.findIndex((i) => i.id === afterId) : -1;
+        return at < 0
+          ? [...prev, ...made]
+          : [...prev.slice(0, at + 1), ...made, ...prev.slice(at + 1)];
+      });
+      return made.map((s) => s.id);
+    },
+    []
+  );
 
   const close = useCallback((id: string) => {
     setItems((prev) => {
@@ -487,6 +584,12 @@ export function useSessions() {
     setItems((prev) =>
       patchSession(prev, id, { resumeAgent: undefined, resumeSessionId: undefined })
     );
+  }, []);
+
+  // The pane has taken the session's start-by-itself agent (it is about to type
+  // it, or has given up on it): drop it, so nothing can start it a second time.
+  const clearStart = useCallback((id: string) => {
+    setItems((prev) => patchSession(prev, id, { startAgent: undefined }));
   }, []);
 
   // Pair two sessions for split view. Symmetric and degree-≤1: each session has
@@ -553,6 +656,7 @@ export function useSessions() {
     activeId,
     setActiveId,
     create,
+    createMany,
     close,
     rename,
     toggleMark,
@@ -562,6 +666,7 @@ export function useSessions() {
     setRunning,
     setAgentId,
     clearResume,
+    clearStart,
     pairSessions,
     unpairSession,
     reorder,

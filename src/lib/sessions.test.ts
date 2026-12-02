@@ -10,6 +10,9 @@ import {
   MARKS,
   moveBefore,
   toggleMarkIn,
+  startCommand,
+  START_AGENTS,
+  subfolderTargets,
   type RailItem,
   type Session,
   splitLayout,
@@ -298,5 +301,68 @@ describe("session marks", () => {
     expect(MARKS).not.toContain("amber");
     expect(MARKS).not.toContain("blue");
     expect(MARKS).not.toContain("yellow");
+  });
+});
+
+describe("subfolderTargets", () => {
+  const e = (name: string, is_dir = true) => ({ name, path: `C:\\Coding\\${name}`, is_dir });
+
+  it("keeps folders, in listing order; drops files and dot-folders", () => {
+    const out = subfolderTargets([e("b"), e(".git"), e("a"), e("notes.md", false)], []);
+    expect(out).toEqual([
+      { name: "b", path: "C:\\Coding\\b" },
+      { name: "a", path: "C:\\Coding\\a" },
+    ]);
+  });
+
+  // A shell reports its folder however the user spelled it: `cd c:/coding/EXP1/`
+  // is the same place as the listing's `C:\Coding\exp1`.
+  it("skips a folder a session is already in, however that session spells it", () => {
+    const out = subfolderTargets(
+      [e("exp1"), e("exp2"), e("exp3"), e("exp4")],
+      ["c:/coding/EXP1/", undefined, "C:\\Coding\\exp3", "C:\\Coding\\exp4\\"]
+    );
+    expect(out.map((t) => t.name)).toEqual(["exp2"]);
+  });
+
+  // Only the folder itself counts: a session deeper inside one, or in a folder
+  // whose name merely starts the same, does not take it off the list.
+  it("does not confuse a folder with one inside it or beside it", () => {
+    const out = subfolderTargets(
+      [e("api"), e("app")],
+      ["C:\\Coding\\api\\src", "C:\\Coding\\app2", "C:\\Coding"]
+    );
+    expect(out.map((t) => t.name)).toEqual(["api", "app"]);
+  });
+
+  it("works on POSIX paths too", () => {
+    const out = subfolderTargets(
+      [
+        { name: "one", path: "/home/me/dev/one", is_dir: true },
+        { name: "two", path: "/home/me/dev/two", is_dir: true },
+      ],
+      ["/home/me/dev/two/"]
+    );
+    expect(out).toEqual([{ name: "one", path: "/home/me/dev/one" }]);
+  });
+});
+
+// What is typed into a new session's shell, with Enter, without anyone clicking.
+describe("startCommand", () => {
+  it("is the agent's own name for every agent on the allowlist", () => {
+    expect(START_AGENTS.map((a) => startCommand(a))).toEqual(["claude", "codex", "agy"]);
+  });
+
+  it("starts agy, which is not resumable", () => {
+    expect(startCommand("agy")).toBe("agy");
+    expect(isResumableAgent("agy")).toBe(false);
+    expect(resumeCommand("agy")).toBeNull();
+  });
+
+  // The value can come out of storage, so anything else must type nothing at all.
+  it("is nothing for anything else", () => {
+    for (const junk of [undefined, "", "vim", "claude --dangerously-skip-permissions", "Claude"]) {
+      expect(startCommand(junk)).toBeNull();
+    }
   });
 });
