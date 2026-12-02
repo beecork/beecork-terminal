@@ -91,6 +91,19 @@ pub(crate) fn shell_kind(program: &str) -> ShellKind {
     }
 }
 
+impl ShellKind {
+    /// What `pty_spawn` answers the webview with: the family of the shell that
+    /// actually started, which on Windows is not always the one asked for (the
+    /// default chain falls through to cmd).
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ShellKind::Posix => "posix",
+            ShellKind::Cmd => "cmd",
+            ShellKind::PowerShell => "powershell",
+        }
+    }
+}
+
 /// Quote a path so `program`'s shell reads it as exactly ONE argument.
 ///
 /// This lives in Rust because only Rust knows which shell the session actually
@@ -311,7 +324,7 @@ pub fn pty_spawn(
     shell: Option<String>,
     cols: u16,
     rows: u16,
-) -> Result<(), String> {
+) -> Result<&'static str, String> {
     let owner = window.label().to_string();
     // Replacing an existing session with this id is only legitimate when it's our
     // OWN window remounting (dev HMR, a pane restart) — then reap and re-open it.
@@ -355,6 +368,9 @@ pub fn pty_spawn(
     let Some((program, child)) = started else {
         return Err(failures.join("; "));
     };
+    // Answered to the webview: the agent auto-start must not type into cmd
+    // (see `startAgent` in TerminalPane), and only Rust knows which shell ran.
+    let kind = shell_kind(&program).name();
     if !failures.is_empty() {
         // Worth a line in the local log — "why is my tab cmd?" — but off this
         // (IPC) thread, since it is file I/O.
@@ -467,7 +483,7 @@ pub fn pty_spawn(
             }
         }
     });
-    Ok(())
+    Ok(kind)
 }
 
 /// The session's input channel plus the shell it's running, taken under one lock.

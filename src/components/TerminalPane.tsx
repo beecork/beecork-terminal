@@ -589,7 +589,7 @@ export default function TerminalPane({
             const replaces = keySelReplaces(e);
             const erase =
               replaces && term.buffer.active.type === "normal" && keySelOnScreen() === "ours"
-                ? keySelErase(keySel, keySelScreen())
+                ? keySelErase(keySel, keySelScreen(), performance.now())
                 : null;
             // Any other key ends it — and takes the highlight off, because a
             // key that sends the program nothing (Caps Lock, Shift+PageUp)
@@ -902,9 +902,23 @@ export default function TerminalPane({
         cols: term.cols,
         rows: term.rows,
       })
-        .then(() => {
+        .then((kind) => {
           badCwdRef.current = null; // this directory works — stop skipping it
           if (!start || !inFolder) return;
+          // Never into Command Prompt. cmd looks for a command in the CURRENT
+          // folder before PATH, so typing `claude` there runs a `claude.bat` or
+          // `claude.exe` sitting in the project — and "Open subfolders" does it
+          // in every ticked folder at once, with nobody pressing Enter. A folder
+          // downloaded from anywhere would run its own code. PowerShell and unix
+          // shells never search the current folder. `kind` is Rust's answer
+          // (the shell that actually started: PowerShell can fall through to
+          // cmd), never a guess made here.
+          if (kind === "cmd") {
+            term.write(
+              `\r\n\x1b[90m[${start} was not started: Command Prompt would run a program of that name from this folder first. Type it yourself to start it.]\x1b[0m\r\n`
+            );
+            return;
+          }
           void inFolder.then((there) => {
             // Not if this shell died, or the pane went, while we were looking.
             if (there && !disposed && seq === spawnSeq && !exitedRef.current) armStart(start);

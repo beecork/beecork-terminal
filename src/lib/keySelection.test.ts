@@ -174,7 +174,7 @@ describe("selection keys", () => {
     const s = prompt("hello world");
     const sel = answer(s, keySelPress(null, s, 0), 5, 8).sel!;
     expect(s.text(sel)).toBe("hello world");
-    expect(keySelErase(sel, s)).toBe("\x1b[3~".repeat(11));
+    expect(keySelErase(sel, s, 2)).toBe("\x1b[3~".repeat(11));
   });
 
   it("modifier-only keys don't count as input that ends a selection", () => {
@@ -592,19 +592,49 @@ describe("deleting the selected text", () => {
     const s = prompt("Molecule");
     const sel = selectedLeft(s, 5, 16, 4);
     expect(s.text(sel)).toBe("cule");
-    expect(keySelErase(sel, s)).toBe(DEL.repeat(4));
+    expect(keySelErase(sel, s, 2)).toBe(DEL.repeat(4));
   });
 
   it("is backspaces when the cursor is at its end", () => {
     const s = prompt("Molecule").to(5, 8);
     const sel = answer(s, keySelPress(null, s, 0), 5, 12).sel!;
     expect(s.text(sel)).toBe("Mole");
-    expect(keySelErase(sel, s)).toBe(BS.repeat(4));
+    expect(keySelErase(sel, s, 2)).toBe(BS.repeat(4));
+  });
+
+  // Shift+Left three times at "abcd|" while the program is slow to draw: two
+  // answers are on screen ("cd" highlighted, cursor on "c"), the third is still
+  // coming. Two forward deletes sent now would land after the program moved to
+  // "b", and take "bc" — a letter never highlighted, and one kept that was.
+  it("is nothing while a selection key is still unanswered", () => {
+    const s = prompt("abcd");
+    let sel = keySelPress(null, s, 0);
+    sel = answer(s, sel, 5, 11, 10).sel!;
+    sel = keySelPress(sel, s, 20);
+    sel = keySelPress(sel, s, 30);
+    sel = answer(s, sel, 5, 10, 40).sel!;
+    expect(s.text(sel)).toBe("cd");
+    expect(keySelErase(sel, s, 50)).toBeNull();
+    // The third answer arrives: now the cursor is where the program has it.
+    sel = answer(s, sel, 5, 9, 60).sel!;
+    expect(s.text(sel)).toBe("bcd");
+    expect(keySelErase(sel, s, 70)).toBe(DEL.repeat(3));
+  });
+
+  // A key the program does nothing with (Shift+Left at the start of the input)
+  // is never answered. It holds the erase off only until no answer would be
+  // followed any more.
+  it("goes ahead once an unanswered key can no longer be answered", () => {
+    const s = prompt("Molecule");
+    let sel = selectedLeft(s, 5, 16, 4);
+    sel = keySelPress(sel, s, 100);
+    expect(keySelErase(sel, s, 100 + KEY_SEL_FOLLOW_MS)).toBeNull();
+    expect(keySelErase(sel, s, 101 + KEY_SEL_FOLLOW_MS)).toBe(DEL.repeat(4));
   });
 
   it("is nothing when nothing is selected", () => {
     const s = prompt("Molecule");
-    expect(keySelErase(keySelPress(null, s, 0), s)).toBeNull();
+    expect(keySelErase(keySelPress(null, s, 0), s, 2)).toBeNull();
   });
 
   // Deleting starts from the cursor. One that has gone elsewhere (a click the
@@ -613,14 +643,14 @@ describe("deleting the selected text", () => {
     const s = prompt("Molecule");
     const sel = selectedLeft(s, 5, 16, 4);
     s.to(5, 9);
-    expect(keySelErase(sel, s)).toBeNull();
+    expect(keySelErase(sel, s, 2)).toBeNull();
   });
 
   it("is nothing when the text is not what the selection key saw", () => {
     const s = prompt("Molecule");
     const sel = selectedLeft(s, 5, 16, 4);
     s.put(5, "C:\\dir> Molepqrs");
-    expect(keySelErase(sel, s)).toBeNull();
+    expect(keySelErase(sel, s, 2)).toBeNull();
   });
 
   // PowerShell replaces its own selection on the same key. Deletes on top of
@@ -629,7 +659,7 @@ describe("deleting the selected text", () => {
     const s = prompt("Molecule");
     const sel = selectedLeft(s, 5, 16, 4);
     s.paint(5, 12, 16);
-    expect(keySelErase(sel, s)).toBeNull();
+    expect(keySelErase(sel, s, 2)).toBeNull();
   });
 
   it("counts a wide character once, though it takes two cells", () => {
@@ -637,7 +667,7 @@ describe("deleting the selected text", () => {
     const s = prompt("abW cd").wide(5, 10);
     const sel = selectedLeft(s, 5, 14, 4); // cells 10..13: the wide one, "c", "d"
     expect(keySelRange(sel)!.length).toBe(4);
-    expect(keySelErase(sel, s)).toBe(DEL.repeat(3));
+    expect(keySelErase(sel, s, 2)).toBe(DEL.repeat(3));
   });
 
   // An emoji is two UTF-16 units in one cell; a letter with a combining mark,
@@ -645,7 +675,7 @@ describe("deleting the selected text", () => {
   it("is nothing when a cell holds more than one UTF-16 unit", () => {
     const s = prompt("Molecule").holds(5, 13, "\ud83d\ude00");
     const sel = selectedLeft(s, 5, 16, 4);
-    expect(keySelErase(sel, s)).toBeNull();
+    expect(keySelErase(sel, s, 2)).toBeNull();
   });
 
   // "hello world " selected whole lost only its "h": Claude Code does not draw
@@ -657,14 +687,14 @@ describe("deleting the selected text", () => {
     const sel = answer(s, keySelPress(null, s, 0), 5, 2).sel!;
     expect(keySelRange(sel)).toEqual({ start: s.at(5, 2), length: 12 });
     expect(s.cell(s.at(5, 13))).toBe("");
-    expect(keySelErase(sel, s)).toBe(DEL.repeat(12));
+    expect(keySelErase(sel, s, 2)).toBe(DEL.repeat(12));
 
     // …and one in the middle, where a run of spaces was skipped over.
     const t = new Screen();
     t.put(5, "> ab  cd").skipped(5, 4).skipped(5, 5).to(5, 8);
     const mid = answer(t, keySelPress(null, t, 0), 5, 2).sel!;
     expect(t.cell(t.at(5, 4))).toBe("");
-    expect(keySelErase(mid, t)).toBe(DEL.repeat(6));
+    expect(keySelErase(mid, t, 2)).toBe(DEL.repeat(6));
   });
 
   describe("across rows", () => {
@@ -679,7 +709,7 @@ describe("deleting the selected text", () => {
       const s = twoRows().wrapOnto(6);
       const sel = selectedLeft(s, 6, 4, 7); // "xxx" + "tail"
       expect(keySelRange(sel)).toEqual({ start: s.at(5, COLS - 3), length: 7 });
-      expect(keySelErase(sel, s)).toBe(DEL.repeat(7));
+      expect(keySelErase(sel, s, 2)).toBe(DEL.repeat(7));
     });
 
     // An agent's input box breaks its own lines, at words and with an indent:
@@ -687,7 +717,7 @@ describe("deleting the selected text", () => {
     it("is nothing where the program broke the line itself", () => {
       const s = twoRows();
       const sel = selectedLeft(s, 6, 4, 7);
-      expect(keySelErase(sel, s)).toBeNull();
+      expect(keySelErase(sel, s, 2)).toBeNull();
     });
 
     // A row the terminal wrapped was full when it did. One that ends in an
@@ -699,13 +729,13 @@ describe("deleting the selected text", () => {
       s.put(5, "> some word").put(6, "  next").wrapOnto(6);
       s.to(6, 6);
       const sel = answer(s, keySelPress(null, s, 0), 5, 7).sel!;
-      expect(keySelErase(sel, s)).toBeNull();
+      expect(keySelErase(sel, s, 2)).toBeNull();
     });
 
     it("still deletes a selection that only reaches the start of its row", () => {
       const s = twoRows(); // row 6 is not marked as wrapped
       const sel = selectedLeft(s, 6, 4, 4); // "tail": no row boundary inside it
-      expect(keySelErase(sel, s)).toBe(DEL.repeat(4));
+      expect(keySelErase(sel, s, 2)).toBe(DEL.repeat(4));
     });
   });
 });

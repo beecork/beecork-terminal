@@ -135,6 +135,15 @@ export interface KeySel {
   head: number;
   /** cursor moves are answers to a selection key until this time (ms) */
   until: number;
+  /** selection keys sent that the program has not yet been seen to answer:
+   *  each press adds one, each move of the head takes one off. While any is
+   *  outstanding the program's cursor may be further on than `head` — the key
+   *  is on its way, or the program is still busy with it — so `keySelErase`
+   *  will not send deletes: they would start from where the PROGRAM's cursor
+   *  ends up, not from the highlight. (Shift+Left ×3 at `abcd|`, the third
+   *  still unanswered: `cd` highlighted, Delete ×2 sent, the program moves to
+   *  `b` first and deletes `bc`.) */
+  pending: number;
   /** the viewport when the last selection key was pressed, cell by cell: what
    *  each cell read, and what was behind it… */
   seen: string[];
@@ -234,11 +243,13 @@ function shifted(sel: KeySel, moved: number): KeySel {
 export function keySelPress(sel: KeySel | null, screen: KeySelScreen, now: number): KeySel {
   let anchor = screen.cursor;
   let head = screen.cursor;
+  let pending = 1;
   if (sel) {
     const moved = movedBy(screen, sel, witness(sel, screen.cols));
     if (moved !== null && screen.cursor === sel.head + moved) {
       anchor = sel.anchor + moved;
       head = sel.head + moved;
+      pending = sel.pending + 1;
     }
   }
   const seen = new Array<string>(screen.viewLength);
@@ -251,6 +262,7 @@ export function keySelPress(sel: KeySel | null, screen: KeySelScreen, now: numbe
     anchor,
     head,
     until: now + KEY_SEL_FOLLOW_MS,
+    pending,
     seen,
     backdrops,
     seenAt: screen.viewStart,
@@ -282,7 +294,7 @@ export function keySelSync(
   if (now <= next.until && screen.cursor !== next.head) {
     const start = Math.min(next.anchor, screen.cursor);
     if (unchanged(screen, next, start, Math.abs(screen.cursor - next.anchor))) {
-      next = { ...next, head: screen.cursor };
+      next = { ...next, head: screen.cursor, pending: Math.max(0, next.pending - 1) };
     }
   }
   // …and painted a selection of its own while it was at it: the program's, then.
@@ -307,6 +319,11 @@ const ERASE_KEYS = { backspace: "\x7f", delete: "\x1b[3~" } as const;
  *    that itself — deletes on top would take the text beside it);
  *  - the program's cursor is not at the head. Deleting starts from the cursor,
  *    and only a cursor at one end of the selection deletes exactly it;
+ *  - a selection key may still be unanswered (`pending`), so the cursor seen
+ *    here is not yet where the program has it. Until `until` passes: an answer
+ *    later than that is not followed either. A program that draws two keys'
+ *    answers in one write leaves this counting high, and then the key goes on
+ *    alone for up to `KEY_SEL_FOLLOW_MS` — the safe side;
  *  - a cell holds more than one UTF-16 unit (an emoji, a letter with a
  *    combining mark). One cell is then not one press of a delete key in every
  *    program, and there is no telling which this one is;
@@ -323,9 +340,10 @@ const ERASE_KEYS = { backspace: "\x7f", delete: "\x1b[3~" } as const;
  * exception is the last cell of a row the selection carries on from: there an
  * empty cell is the gap a program leaves before its own line break.
  */
-export function keySelErase(sel: KeySel, screen: KeySelScreen): string | null {
+export function keySelErase(sel: KeySel, screen: KeySelScreen, now: number): string | null {
   const range = keySelRange(sel);
   if (!range || screen.cursor !== sel.head) return null;
+  if (sel.pending > 0 && now <= sel.until) return null;
   if (!unchanged(screen, sel, range.start, range.length) || repainted(screen, sel, range)) {
     return null;
   }

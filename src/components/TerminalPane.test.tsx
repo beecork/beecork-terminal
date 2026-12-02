@@ -29,6 +29,8 @@ let keyPressed: (() => void) | null = null;
 // trimRight, because the rejoin depends on both.
 const TEST_COLS = 80;
 let bufferRows: { text: string; wrapped: boolean }[] = [];
+/** Everything the pane wrote to its terminal itself (banners, notes). */
+const termWrites: string[] = [];
 const setLine = (text: string) => {
   bufferRows = [{ text, wrapped: false }];
 };
@@ -99,7 +101,9 @@ vi.mock("@xterm/xterm", () => {
     }
     loadAddon() {}
     focus() {}
-    write() {}
+    write(data: string) {
+      termWrites.push(data);
+    }
     attachCustomKeyEventHandler() {}
     registerLinkProvider(p: LinkProvider) {
       provider = p;
@@ -145,7 +149,7 @@ vi.mock("@xterm/addon-webgl", () => ({
 }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
-const invoke = vi.fn((..._args: unknown[]) => Promise.resolve());
+const invoke = vi.fn((..._args: unknown[]): Promise<unknown> => Promise.resolve());
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invoke(...args),
   Channel: class {
@@ -613,6 +617,7 @@ describe("an agent that starts by itself", () => {
     </SettingsProvider>
   );
   /** Everything typed into the shell so far. */
+  const written = () => termWrites.join("");
   const typed = () =>
     invoke.mock.calls.filter((c) => c[0] === "pty_write").map((c) => (c[1] as { data: string }).data);
   /** The channel of the most recent spawn: the shell's voice. */
@@ -727,6 +732,31 @@ describe("an agent that starts by itself", () => {
     await open();
     await wait(10_000);
     expect(typed()).toEqual([]);
+  });
+
+  // cmd runs a `claude.bat` from the CURRENT folder before looking on PATH, so
+  // typing the name there would run whatever the project folder holds. Rust
+  // says which shell actually started; into cmd, nothing is typed.
+  it("types nothing into Command Prompt, and says why", async () => {
+    invoke.mockImplementation((cmd: unknown) =>
+      Promise.resolve(cmd === "pty_spawn" ? "cmd" : undefined)
+    );
+    termWrites.length = 0;
+    await open();
+    await says();
+    await wait(10_000);
+    expect(typed()).toEqual([]);
+    expect(written()).toContain("claude was not started: Command Prompt");
+  });
+
+  it("types it into PowerShell", async () => {
+    invoke.mockImplementation((cmd: unknown) =>
+      Promise.resolve(cmd === "pty_spawn" ? "powershell" : undefined)
+    );
+    await open();
+    await says();
+    await wait(400);
+    expect(typed()).toEqual(["claude\r"]);
   });
 
   it("types nothing for a session opened without a folder of its own", async () => {

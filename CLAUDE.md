@@ -197,7 +197,13 @@ read it before changing that mechanism.
   echoes the text and the shell shows it again, so the command appears twice.
   It is typed once the start-up output has paused (`START_SETTLE_MS`), with a
   long stop (`START_MAX_WAIT_MS`); a key pressed meanwhile goes in behind it.
-  The name comes from the resume allowlist and nowhere else (`startCommand`):
+  (4) Never into Command Prompt: cmd looks in the CURRENT folder before PATH,
+  so typing `claude` there runs a `claude.bat` the project folder holds — in
+  every ticked folder at once. `pty_spawn` answers with the kind of shell that
+  actually started (PowerShell can fall through to cmd) and the pane skips cmd
+  with a note; the webview never guesses the shell.
+  The name comes from a fixed start list and nowhere else (`STARTABLE` /
+  `startCommand` — the resume list plus `agy`, which cannot be resumed):
   it is typed with Enter and nobody clicking, and it sits in storage across
   relaunches, because a pane starts its shell only when first shown. Pinned by
   "an agent that starts by itself" in `TerminalPane.test.tsx` and "sessions
