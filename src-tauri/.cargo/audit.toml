@@ -32,4 +32,10 @@ ignore = [
   "RUSTSEC-2026-0368", # zip: SUID/SGID bits preserved on extraction
   "RUSTSEC-2026-0369", # zip: permissions applied through symlinks
   "RUSTSEC-2026-0429", # zip: `extract` aborts on a symlink entry with a large declared size
+  # Same family, same reasoning. 0545 (AES entries not authenticated) needs an
+  # encrypted archive, and ours is signed by us and checked before it is opened;
+  # 0548 is `ZipStreamReader`, which the updater never uses (it opens
+  # `ZipArchive`, updater.rs `extract_zip`).
+  "RUSTSEC-2026-0545", # zip: AES entries returned without checking their authentication code
+  "RUSTSEC-2026-0548", # zip: ZipStreamReader extracts entries under local-header names
 ]
