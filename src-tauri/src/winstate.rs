@@ -68,6 +68,7 @@
 //! version, a refused write — means "open as configured".
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicU64;
 use std::sync::Mutex;
 use tauri::{WebviewWindow, Window, WindowEvent};
 
@@ -101,13 +102,45 @@ pub(crate) struct Saved {
 #[derive(Default)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct WindowState {
-    /// The placement last read from the live window. `Destroyed` writes this:
-    /// by then the window can no longer be asked.
-    seen: Mutex<Option<Saved>>,
+    /// The placement last read from the live window, with its reading number.
+    /// `Destroyed` writes this: by then the window can no longer be asked.
+    seen: Mutex<Option<(Saved, u64)>>,
+    /// The last reading number handed out. Readings are taken on the event
+    /// loop, one event at a time, so the numbers follow the window's history.
+    readings: AtomicU64,
     /// What the file holds, as far as this process knows — and the lock every
     /// writer holds while it writes. A focus-loss write runs on its own thread
     /// and must not interleave with the one made at close.
-    written: Mutex<Option<Saved>>,
+    written: Mutex<Written>,
+}
+
+/// What the file holds, and the newest reading sent to it.
+///
+/// A focus-loss or minimise save is written by a thread of its own (a virus
+/// scanner can make even a 70-byte write take a while), so it can reach the
+/// lock AFTER a later save — the one made at close, which runs inline. Written
+/// then, its older placement would replace the newer one, and the window would
+/// reopen where it was before it was last moved or maximised. So a reading
+/// older than one already sent is dropped.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct Written {
+    saved: Option<Saved>,
+    newest: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Written {
+    /// Is `saved`, reading number `reading`, to be written? Claims the reading
+    /// whatever the answer, so no older one can follow it. Pure, so the rule
+    /// can be tested.
+    pub(crate) fn wants(&mut self, saved: Saved, reading: u64) -> bool {
+        if reading <= self.newest {
+            return false;
+        }
+        self.newest = reading;
+        self.saved != Some(saved)
+    }
 }
 
 /// What a placement says, as a record. Pure, so the rule can be tested.
@@ -268,13 +301,14 @@ fn load(app: &tauri::AppHandle) -> Option<Saved> {
 
 /// Write the record: to a file beside it, then renamed over it, so that a
 /// reader finds the old record or the new one and never half of either.
-/// One writer at a time, and nothing at all when the file already says so.
+/// One writer at a time, and nothing at all when the file already says so or
+/// a newer reading has already been sent (`Written`).
 #[cfg(windows)]
-fn save(app: &tauri::AppHandle, saved: Saved) {
+fn save(app: &tauri::AppHandle, saved: Saved, reading: u64) {
     use tauri::Manager;
     let state = app.state::<WindowState>();
     let mut written = state.written.lock().unwrap_or_else(|e| e.into_inner());
-    if *written == Some(saved) {
+    if !written.wants(saved, reading) {
         return;
     }
     let Some(path) = state_file(app) else { return };
@@ -286,7 +320,7 @@ fn save(app: &tauri::AppHandle, saved: Saved) {
     }
     let beside = path.with_extension("tmp");
     if std::fs::write(&beside, text).is_ok() && std::fs::rename(&beside, &path).is_ok() {
-        *written = Some(saved);
+        written.saved = Some(saved);
     }
 }
 
@@ -303,8 +337,9 @@ pub fn restore_and_show(window: &WebviewWindow) {
             if let (Some(saved), Ok(hwnd)) = (load(app), window.hwnd()) {
                 if os::place(hwnd.0, saved) {
                     let state = app.state::<WindowState>();
-                    *state.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved);
-                    *state.written.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved);
+                    // Reading 0: what the file already holds, so nothing to send.
+                    *state.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((saved, 0));
+                    state.written.lock().unwrap_or_else(|e| e.into_inner()).saved = Some(saved);
                 }
             }
         }
@@ -326,6 +361,7 @@ pub fn restore_and_show(window: &WebviewWindow) {
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
     #[cfg(windows)]
     {
+        use std::sync::atomic::Ordering;
         use tauri::Manager;
         if window.label() != MAIN {
             return;
@@ -339,14 +375,15 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
                 return None;
             }
             let saved = os::read(window.hwnd().ok()?.0)?;
-            *state.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved);
-            Some(saved)
+            let reading = state.readings.fetch_add(1, Ordering::Relaxed) + 1;
+            *state.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((saved, reading));
+            Some((saved, reading))
         };
         // Off the main thread: a virus scanner can make even a 70-byte write
         // take a while.
-        let save_later = |saved: Saved| {
+        let save_later = |saved: Saved, reading: u64| {
             let app = window.app_handle().clone();
-            std::thread::spawn(move || save(&app, saved));
+            std::thread::spawn(move || save(&app, saved, reading));
         };
         match event {
             // Going to the taskbar is a save point of its own: the focus event
@@ -354,9 +391,9 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             // webview's, and a minimised webview says nothing), and a window
             // can be ended while it sits there.
             WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
-                if let Some(saved) = look() {
+                if let Some((saved, reading)) = look() {
                     if window.is_minimized().unwrap_or(false) {
-                        save_later(saved);
+                        save_later(saved, reading);
                     }
                 }
             }
@@ -364,20 +401,20 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
             // a window can end without a close request — logging off, the
             // updater's restart, a kill.
             WindowEvent::Focused(false) => {
-                if let Some(saved) = look() {
-                    save_later(saved);
+                if let Some((saved, reading)) = look() {
+                    save_later(saved, reading);
                 }
             }
             // Inline, because the process may be gone before a thread would run.
             WindowEvent::CloseRequested { .. } => {
-                if let Some(saved) = look() {
-                    save(window.app_handle(), saved);
+                if let Some((saved, reading)) = look() {
+                    save(window.app_handle(), saved, reading);
                 }
             }
             WindowEvent::Destroyed => {
                 let last = *state.seen.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(saved) = last {
-                    save(window.app_handle(), saved);
+                if let Some((saved, reading)) = last {
+                    save(window.app_handle(), saved, reading);
                 }
             }
             _ => {}
@@ -426,6 +463,23 @@ mod tests {
     fn an_empty_rectangle_is_no_record() {
         assert_eq!(saved_from(SW_SHOWNORMAL, 0, (10, 10, 10, 500)), None);
         assert_eq!(saved_from(SW_SHOWNORMAL, 0, (10, 500, 900, 10)), None);
+    }
+
+    // Focus is lost (reading 1, written by a thread of its own), then the
+    // window is moved and closed (reading 2, written inline). If the thread
+    // reaches the lock last, it must not put the older placement back.
+    #[test]
+    fn an_older_reading_never_replaces_a_newer_one() {
+        let mut file = Written::default();
+        assert!(file.wants(saved(true), 2));
+        file.saved = Some(saved(true));
+        assert!(!file.wants(saved(false), 1));
+        // The close's `Destroyed` sends the same reading again: nothing to do.
+        assert!(!file.wants(saved(true), 2));
+        // A newer reading that says what the file says writes nothing either…
+        assert!(!file.wants(saved(true), 3));
+        // …and one that says something else is written.
+        assert!(file.wants(saved(false), 4));
     }
 
     #[test]
