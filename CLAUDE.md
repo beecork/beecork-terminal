@@ -352,6 +352,40 @@ and no devtools — so without this file a crash report is the words "it crashed
     (`shell::default_candidates`) — keep it cached; finding pwsh walks `PATH`,
     and one entry on a dead network share stalls the IPC thread.
 
+## Window (`src-tauri/src/winstate.rs`)
+
+- **On Windows the main window is put back as it was last closed, in `setup()`,
+  before the event loop runs.** Not cosmetic: a window that opens small is
+  enlarged by hand after the first shell has drawn its prompt, and a prompt DRAWN
+  wrapped and then widened leaves PowerShell's PSReadLine typing at its old
+  column — in the middle of the prompt, erasing the rest. Other platforms open
+  as configured, as before.
+- **On Windows the config window is created HIDDEN and shown exactly once, by
+  `restore_and_show`.** Tauri shows a visible config window ~400 ms before
+  `setup()` can touch it (the webview is created in between), so it flashed at
+  the configured size, then at the saved position, before reaching the saved
+  size. Never make it visible in the Windows config again, and never make the
+  `show()` conditional — a window left hidden is an app that did not start.
+- **The hidden flag lives in `tauri.windows.conf.json`, not `tauri.conf.json`,
+  and that file REPEATS the main window's whole entry.** macOS and Linux have
+  nothing to restore, so their window stays visible from creation, as it always
+  was. Tauri merges a platform file as a JSON Merge Patch, which replaces an
+  array whole — a window setting changed in `tauri.conf.json` alone silently
+  stops applying on Windows. Change both. Pinned by
+  `the_windows_config_is_the_main_window_made_hidden`.
+- **The placement is Windows' own (`GetWindowPlacement` / `SetWindowPlacement`),
+  not Tauri's calls** — the only `unsafe` in the app, and for two reasons.
+  tao's `maximize()` on a hidden window shows it and hides it again (a full-size
+  blank flicker, ~30 ms); `SetWindowPlacement` goes from hidden to "maximised,
+  returning to this rectangle" in one step. And the rectangle to return to cannot
+  be followed from `Moved`/`Resized`: dragging a maximised window to another
+  screen un-maximises it under the cursor, so every position on the way looked
+  like an ordinary move and the record ended up hanging off the screen's edge —
+  the window then reopened on the wrong monitor.
+- **The record is replaced by rename and read with retries.** A quick restart
+  reads while the closing copy writes; a file caught truncated was "no record"
+  and the window opened small.
+
 ## Linux (`src-tauri/src/lib.rs`, `src-tauri/src/fs.rs`)
 
 Linux fails *silently* — no crash, no log line, just a window that never fills in.

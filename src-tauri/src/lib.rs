@@ -6,6 +6,7 @@ mod pty;
 mod shell;
 mod sound;
 mod watcher;
+mod winstate;
 
 use pty::PtyState;
 use tauri::{Manager, WindowEvent};
@@ -52,7 +53,10 @@ pub fn run() {
         .manage(PtyState::default())
         .manage(sound::SoundState::new())
         .manage(watcher::WatchControl::default())
+        .manage(winstate::WindowState::default())
         .on_window_event(|window, event| {
+            // Remember where the main window is and how large (winstate.rs).
+            winstate::on_window_event(window, event);
             // Closing a window kills the PTY sessions it owns (no orphans).
             if let WindowEvent::Destroyed = event {
                 pty::kill_by_owner(window.state::<PtyState>().inner(), window.label());
@@ -62,6 +66,15 @@ pub fn run() {
             // Tauri creates the config windows BEFORE calling setup, so this
             // line in the log means the window and webview exist (diag.rs).
             diag::ready();
+            // On Windows the config window is created HIDDEN
+            // (tauri.windows.conf.json). This puts it back where it was last
+            // closed and shows it — the only show there is, so every config
+            // window must pass through here, and before anything else can run
+            // in it: the first shell must draw its prompt at the size the
+            // window will keep (winstate.rs). Elsewhere it does nothing.
+            for window in app.webview_windows().values() {
+                winstate::restore_and_show(window);
+            }
             #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
