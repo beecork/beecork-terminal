@@ -85,6 +85,19 @@ const START_SETTLE_MS = 400;
  *  or never stops printing, must not swallow the start. */
 const START_MAX_WAIT_MS = 4000;
 
+/** A pane's `pty_kill`, sent as it unmounted and not answered yet, by session
+ *  id. A remount (React StrictMode in dev, an HMR update, the error boundary's
+ *  "Try again") kills a session and spawns the same id again at once — and the
+ *  two are separate requests, which the backend does NOT always handle in the
+ *  order they were sent: right after a page load it handled the spawn first in
+ *  4 of 6 loads (traced in the backend), and the late kill then
+ *  took the shell that spawn had just started: "[process exited]" in a pane
+ *  nobody had touched. So a spawn of an id waits until the kill sent before it
+ *  has been answered — up to `KILL_WAIT_MS`, so a kill that is never answered
+ *  cannot leave a pane without a shell. */
+const killsInFlight = new Map<string, Promise<void>>();
+const KILL_WAIT_MS = 2000;
+
 /** How long after a pane reappears to repaint it a second time. Long enough to
  *  be a different compositing pass than the first, short enough that a pane that
  *  did lose its picture is never blank for a noticeable beat. */
@@ -892,17 +905,30 @@ export default function TerminalPane({
               )
             : Promise.resolve(false);
       }
-      invoke("pty_spawn", {
-        id: sessionId,
-        cwd,
-        onEvent: channel,
-        // Read through lookRef, not a prop: `spawn` is built once per mount, and
-        // a restart must honour the shell chosen in Settings since then.
-        shell: shellRequest(lookRef.current.settings),
-        cols: term.cols,
-        rows: term.rows,
-      })
+      const ask = () =>
+        invoke("pty_spawn", {
+          id: sessionId,
+          cwd,
+          onEvent: channel,
+          // Read through lookRef, not a prop: `spawn` is built once per mount, and
+          // a restart must honour the shell chosen in Settings since then.
+          shell: shellRequest(lookRef.current.settings),
+          cols: term.cols,
+          rows: term.rows,
+        });
+      // After the kill of this id an unmounted pane sent, if it is still on its
+      // way (see `killsInFlight`) — and not at all if this pane went meanwhile,
+      // or a newer spawn took over.
+      const kill = killsInFlight.get(sessionId);
+      const skipped = Symbol();
+      const reply = kill
+        ? Promise.race([kill, new Promise((r) => setTimeout(r, KILL_WAIT_MS))]).then(() =>
+            disposed || seq !== spawnSeq ? skipped : ask()
+          )
+        : ask();
+      reply
         .then((kind) => {
+          if (kind === skipped) return;
           badCwdRef.current = null; // this directory works — stop skipping it
           if (!start || !inFolder) return;
           // Never into Command Prompt. cmd looks for a command in the CURRENT
@@ -1074,7 +1100,15 @@ export default function TerminalPane({
       dataSub.dispose();
       resizeSub.dispose();
       startKeySub.dispose();
-      invoke("pty_kill", { id: sessionId }).catch(() => {});
+      // Remembered until it is answered: a remount's spawn of this id waits for it.
+      const kill = invoke("pty_kill", { id: sessionId }).then(
+        () => {},
+        () => {}
+      );
+      killsInFlight.set(sessionId, kill);
+      void kill.then(() => {
+        if (killsInFlight.get(sessionId) === kill) killsInFlight.delete(sessionId);
+      });
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
