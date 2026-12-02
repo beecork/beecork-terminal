@@ -31,6 +31,7 @@ import {
   isModifierOnly,
   isSelectionKey,
   keySelErase,
+  keySelHighlight,
   keySelPress,
   keySelRange,
   keySelReplaces,
@@ -486,24 +487,9 @@ export default function TerminalPane({
         },
       };
     };
-    /** Is the highlight on screen still the one drawn last? xterm moves its own
-     *  copy up a row for every line trimmed off a full scrollback — right for
-     *  text that scrolled, wrong for an input box redrawn in place ("drifted":
-     *  in a long agent session the highlight slid off the text, a row per line
-     *  printed). And whatever else selects or clears — the mouse, the search
-     *  box, Select all, a paste — is not ours to undo ("theirs"). */
-    const keySelOnScreen = (): "none" | "ours" | "drifted" | "theirs" => {
-      const was = keySelDrawn;
-      if (!was) return "none";
-      const at = term.getSelectionPosition();
-      const same =
-        at &&
-        at.start.x === was.start.x &&
-        at.end.x === was.end.x &&
-        at.end.y - at.start.y === was.end.y - was.start.y;
-      if (!same) return "theirs";
-      return at.start.y === was.start.y ? "ours" : "drifted";
-    };
+    /** Is the highlight on screen still the one drawn last — or someone
+     *  else's, or none at all? See `keySelHighlight`. */
+    const keySelOnScreen = () => keySelHighlight(keySelDrawn, term.getSelectionPosition());
     /** Take our highlight off, if it is ours that is on screen. */
     const hideKeySel = () => {
       const on = keySelOnScreen();
