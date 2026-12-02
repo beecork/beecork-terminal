@@ -176,6 +176,15 @@ function folderKey(p: string): string {
   return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
+/** Are these one folder, however spelled (`folderKey`)? Windows reports a
+ *  shell's folder with a trailing separator (`C:\work\app\`) where the app
+ *  stores it without one, so a plain `===` saw the folder "move" the moment the
+ *  first status poll landed. */
+export function sameFolder(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return a === b;
+  return folderKey(a) === folderKey(b);
+}
+
 /**
  * The subfolders "Open subfolders as sessions" offers, in listing order: real
  * directories only (the listing does not follow links), no dot-folders, and

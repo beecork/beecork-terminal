@@ -24,6 +24,7 @@ import {
   parseOsc7,
 } from "../lib/paths";
 import { nameFromTitle, resumeCommand, startCommand } from "../lib/sessions";
+import { holdStart, isTypedText } from "../lib/pendingStart";
 import { useContextMenu } from "../lib/useContextMenu";
 import { copyText, readText } from "../lib/clipboard";
 import { clipboardKeyAction } from "../lib/termKeys";
@@ -794,9 +795,14 @@ export default function TerminalPane({
     let startSawOutput = false;
     let startSettle: ReturnType<typeof setTimeout> | undefined;
     let startLimit: ReturnType<typeof setTimeout> | undefined;
+    // While a start waits, App's own writes to this shell (a dropped file, the
+    // file panel's cd) ask first — see lib/pendingStart.
+    let releaseStart: (() => void) | undefined;
     const dropStart = () => {
       clearTimeout(startSettle);
       clearTimeout(startLimit);
+      releaseStart?.();
+      releaseStart = undefined;
       startLine = null;
     };
     // `\r`, not `\n`: the only submit byte Windows ConPTY accepts.
@@ -812,6 +818,7 @@ export default function TerminalPane({
     };
     const armStart = (line: string) => {
       startLine = line;
+      releaseStart = holdStart(sessionId, typeStart);
       startLimit = setTimeout(typeStart, START_MAX_WAIT_MS);
       if (startSawOutput) startAfterPause();
     };
@@ -1018,6 +1025,9 @@ export default function TerminalPane({
       }
       // Typing your own command dismisses the restored-session Resume offer.
       if (resumeRef.current) cbRef.current.onResumeConsumed(sessionId);
+      // Text that arrives without a key press (a paste, an IME composition) must
+      // not get in front of a waiting agent either: the name first, then this.
+      if (startLine && isTypedText(data)) typeStart();
       // Send to the shell FIRST — terminal input must never be blocked by anything
       // below it (a throwing sound call once swallowed Enter). Sound is best-effort.
       invoke("pty_write", { id: sessionId, data }).catch(() => {});
@@ -1035,9 +1045,10 @@ export default function TerminalPane({
     );
     // A key pressed while the agent's name is still waiting must not get in
     // front of it: type the name now and let the key follow (xterm fires this
-    // before the key's own onData). `onKey`, not `onData`: only a real key press
-    // counts. onData also carries the terminal's replies to a shell that queries
-    // it while starting, and those would end the wait before the prompt is up.
+    // before the key's own onData). Not every onData: it also carries the
+    // terminal's replies to a shell that queries it while starting, and those
+    // would end the wait before the prompt is up. Text that comes WITHOUT a key
+    // press is caught in onData instead (`isTypedText`, lib/pendingStart).
     const startKeySub = term.onKey(() => {
       if (startLine) typeStart();
     });

@@ -12,6 +12,7 @@ import {
   toggleMarkIn,
   startCommand,
   START_AGENTS,
+  sameFolder,
   subfolderTargets,
   type RailItem,
   type Session,
@@ -344,6 +345,23 @@ describe("subfolderTargets", () => {
       ["/home/me/dev/two/"]
     );
     expect(out).toEqual([{ name: "one", path: "/home/me/dev/one" }]);
+  });
+});
+
+// The file panel's look-only view lasts while the terminal is in the folder it
+// was taken against. Windows reports that folder with a trailing separator.
+describe("sameFolder", () => {
+  it("is one folder however it is spelled", () => {
+    expect(sameFolder("C:\\work\\app", "C:\\work\\app\\")).toBe(true);
+    expect(sameFolder("C:\\Work\\App", "c:/work/app")).toBe(true);
+    expect(sameFolder("/home/me/app/", "/home/me/app")).toBe(true);
+  });
+
+  it("is not a different folder, nor one folder against none", () => {
+    expect(sameFolder("C:\\work\\app", "C:\\work\\app2")).toBe(false);
+    expect(sameFolder("C:\\work\\app", "C:\\work")).toBe(false);
+    expect(sameFolder("C:\\work", null)).toBe(false);
+    expect(sameFolder(null, null)).toBe(true);
   });
 });
 
