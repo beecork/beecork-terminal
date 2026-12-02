@@ -223,7 +223,13 @@ pub fn list_dir(path: Option<String>) -> Result<Listing, String> {
 
     let mut entries: Vec<Entry> = Vec::new();
     for e in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
-        let e = e.map_err(|e| e.to_string())?;
+        // An error part-way through lists what was read, instead of failing the
+        // folder. It used to fail the listing, so one bad read blanked the file
+        // panel AND read as "this folder is gone" to an agent waiting to start
+        // in it (TerminalPane, `inFolder`), which then never started. `break`:
+        // the standard library ends the stream after an error anyway (on
+        // Windows and unix alike), so there is nothing after it to read.
+        let Ok(e) = e else { break };
         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
         entries.push(Entry {
             name: e.file_name().to_string_lossy().into_owned(),
@@ -405,6 +411,30 @@ mod tests {
         assert_eq!(data.content, "first");
         // Saving against the mtime we just read is not a conflict.
         assert!(write_file(p, "second".into(), Some(data.mtime)).is_ok());
+    }
+
+    // The file panel's listing, and the folder check an agent waiting to start
+    // in a new session relies on: a folder that is there lists, one that is
+    // gone does not.
+    #[test]
+    fn list_dir_lists_folders_first_and_fails_only_for_a_missing_folder() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("b.txt"), "").unwrap();
+        std::fs::write(d.path().join("A.txt"), "").unwrap();
+        std::fs::create_dir(d.path().join("z")).unwrap();
+        let root = d.path().to_string_lossy().into_owned();
+        let names: Vec<_> = list_dir(Some(root))
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        assert_eq!(
+            names,
+            [("z".into(), true), ("A.txt".into(), false), ("b.txt".into(), false)]
+        );
+        let gone = d.path().join("gone").to_string_lossy().into_owned();
+        assert!(list_dir(Some(gone)).is_err());
     }
 
     #[test]

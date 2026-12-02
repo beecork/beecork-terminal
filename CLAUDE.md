@@ -196,7 +196,13 @@ read it before changing that mechanism.
   in `~`. (3) Typed before a unix shell's line editor is up, the tty driver
   echoes the text and the shell shows it again, so the command appears twice.
   It is typed once the start-up output has paused (`START_SETTLE_MS`), with a
-  long stop (`START_MAX_WAIT_MS`); a key pressed meanwhile goes in behind it.
+  long stop (`START_MAX_WAIT_MS`); a key pressed meanwhile goes in behind it,
+  and so must everything else that writes to that shell — not only keys: a
+  paste or IME text reaches `onData` with no `onKey` (`isTypedText`), and a
+  dropped file and the file panel's cd go from App straight to the backend,
+  so App asks `lib/pendingStart` first (the cd then only re-roots the panel,
+  as when an agent is running). Typed in front, `git status` became
+  `git statusclaude`.
   (4) Never into Command Prompt: cmd looks in the CURRENT folder before PATH,
   so typing `claude` there runs a `claude.bat` the project folder holds — in
   every ticked folder at once. `pty_spawn` answers with the kind of shell that
@@ -206,8 +212,9 @@ read it before changing that mechanism.
   `startCommand` — the resume list plus `agy`, which cannot be resumed):
   it is typed with Enter and nobody clicking, and it sits in storage across
   relaunches, because a pane starts its shell only when first shown. Pinned by
-  "an agent that starts by itself" in `TerminalPane.test.tsx` and "sessions
-  opened from subfolders" in `sessions.persist.test.ts`.
+  "an agent that starts by itself" in `TerminalPane.test.tsx`,
+  `pendingStart.test.ts` and "sessions opened from subfolders" in
+  `sessions.persist.test.ts`.
 
 ## CSS (`src/App.css`) — these overrides are load-bearing
 

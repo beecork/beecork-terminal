@@ -25,6 +25,7 @@ import {
 import { useSessionStatus } from "./lib/useSessionStatus";
 import { basename } from "./lib/paths";
 import { listDir, ptyCd, ptyInsertPaths, setWatchRoot } from "./lib/api";
+import { startBeforeInput, startPending } from "./lib/pendingStart";
 import { usePersistedState } from "./lib/persist";
 import { useDrag } from "./lib/useDrag";
 import { useRailWidth, paneRoom } from "./lib/useRailWidth";
@@ -291,13 +292,16 @@ export default function App() {
   // …but not while an agent owns the prompt. `cd …` written to a session running
   // Claude Code isn't a command, it's a MESSAGE: you click a folder to look at it
   // and instead say "cd /some/path" to your agent. So when a known agent is
-  // running we re-root the browser view alone and leave the pty untouched.
+  // running we re-root the browser view alone and leave the pty untouched. The
+  // same while an agent is still WAITING to be typed into a new session's shell
+  // (lib/pendingStart): the cd would land first, the agent would then start in
+  // the folder clicked, not the one the session was opened for.
   // Quoting and the Enter byte are the backend's job otherwise — it knows which
   // shell this session actually runs (see api.ptyCd).
   const openInTerminal = useCallback(
     (dir: string) => {
       const s = sessionsRef.current.find((x) => x.id === activeIdRef.current);
-      if (isResumableAgent(s?.running)) {
+      if (isResumableAgent(s?.running) || startPending(activeIdRef.current)) {
         // Look, don't type. Tagged with the cwd/session it was taken against so a
         // real `cd` or a tab switch puts the browser back in step automatically.
         setBrowse({ dir, againstCwd: terminalCwdRef.current, sessionId: activeIdRef.current });
@@ -386,6 +390,9 @@ export default function App() {
         if (event.payload.type !== "drop") return;
         const paths = event.payload.paths;
         if (!paths.length) return;
+        // An agent waiting to start in this session goes first, as for a key
+        // press: the paths then land in its input, not in front of its name.
+        startBeforeInput(activeIdRef.current);
         ptyInsertPaths(activeIdRef.current, paths).catch(() => {});
         focusTerminal();
       })

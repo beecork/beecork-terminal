@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, act } from "@testing-library/react";
+import { render, act, cleanup } from "@testing-library/react";
+import { startBeforeInput, startPending } from "../lib/pendingStart";
 
 // xterm and the Tauri bridge are the two things a jsdom test cannot have: one
 // wants a real canvas/GPU, the other a Rust backend. Both are mocked to the
@@ -711,6 +712,75 @@ describe("an agent that starts by itself", () => {
     expect(typed()).toEqual(["claude\r"]);
     await wait(10_000);
     expect(typed()).toEqual(["claude\r"]);
+  });
+
+  // Text can reach the shell with no key press at all: a paste (Ctrl+V, the
+  // menu's Paste), an IME composition. Typed in front of the name, a paste of
+  // `git status` became `git statusclaude` and ran.
+  it("lets text pasted meanwhile go in behind it too", async () => {
+    await open();
+    await says();
+    await wait(100);
+    await act(async () => dataSent?.("git status"));
+    expect(typed()).toEqual(["claude\r", "git status"]);
+    await wait(10_000);
+    expect(typed()).toEqual(["claude\r", "git status"]);
+  });
+
+  it("…a paste wrapped for bracketed paste included", async () => {
+    await open();
+    await says();
+    await act(async () => dataSent?.("\x1b[200~git status\x1b[201~"));
+    expect(typed()).toEqual(["claude\r", "\x1b[200~git status\x1b[201~"]);
+  });
+
+  // The terminal answers a starting shell's queries through the same onData.
+  // Those are not the user, and must not end the wait early.
+  it("does not count the terminal's own replies as the user's text", async () => {
+    await open();
+    await act(async () => dataSent?.("\x1b[?1;2c")); // device attributes
+    await act(async () => dataSent?.("\x1b[24;1R")); // cursor position
+    await act(async () => dataSent?.("\x1b[I")); // focus in
+    expect(typed()).toEqual(["\x1b[?1;2c", "\x1b[24;1R", "\x1b[I"]);
+    await says();
+    await wait(400);
+    expect(typed()).toEqual(["\x1b[?1;2c", "\x1b[24;1R", "\x1b[I", "claude\r"]);
+  });
+
+  // App writes to the shell too (a dropped file, the file panel's cd), and
+  // asks the pane first — see lib/pendingStart.
+  it("tells the rest of the app that a start is waiting, and types it when asked", async () => {
+    expect(startPending("s1")).toBe(false);
+    await open();
+    await says();
+    expect(startPending("s1")).toBe(true);
+    startBeforeInput("s1");
+    expect(typed()).toEqual(["claude\r"]);
+    expect(startPending("s1")).toBe(false);
+    await wait(10_000);
+    expect(typed()).toEqual(["claude\r"]);
+  });
+
+  it("stops saying so once it has been typed, dropped, or the pane is gone", async () => {
+    await open();
+    await says();
+    await wait(400);
+    expect(typed()).toEqual(["claude\r"]);
+    expect(startPending("s1")).toBe(false);
+    cleanup();
+
+    invoke.mockClear();
+    await open();
+    await act(async () => shell().onmessage?.({ event: "exit", data: -1 }));
+    expect(startPending("s1")).toBe(false);
+    cleanup();
+
+    const view = await open();
+    expect(startPending("s1")).toBe(true);
+    view.unmount();
+    expect(startPending("s1")).toBe(false);
+    startBeforeInput("s1"); // nothing left to type
+    expect(typed()).toEqual([]);
   });
 
   // A folder that has gone does not fail the spawn: the shell quietly opens in
