@@ -342,6 +342,8 @@ pub fn pty_spawn(
     // pane that fails on every keypress. An explicit choice is a single entry.
     let mut failures: Vec<String> = Vec::new();
     let mut started = None;
+    // Read before the candidates are (see `shell::default_is_resolved`).
+    let resolved_default = shell.is_none() && crate::shell::default_is_resolved();
     for program in crate::shell::candidates(shell.as_deref()) {
         match pair.slave.spawn_command(shell_command(&program, &dir)) {
             Ok(child) => {
@@ -361,7 +363,7 @@ pub fn pty_spawn(
         let note = format!("started {program} after: {}", failures.join("; "));
         thread::spawn(move || crate::diag::note("shell-fallback", &note));
     }
-    if shell.is_none() {
+    if resolved_default {
         // So Settings names what really runs (see `shell::shell_info`).
         crate::shell::record_started_default(&program);
     }
@@ -1206,9 +1208,11 @@ mod tests {
 
             // The prompt that follows this command is drawn at 40 columns: folded.
             // (And keep the rest of this session out of the user's history file.)
+            // Under strict mode, as a profile may set it: the repair must still
+            // work there, where reading a variable that was never set throws.
             send(
                 "try { Set-PSReadLineOption -HistorySaveStyle SaveNothing } catch { }; \
-                 'BCK' + '-READY'\r",
+                 Set-StrictMode -Version Latest; 'BCK' + '-READY'\r",
             );
             assert!(wait_for("BCK-READY"), "{program} never became ready");
             std::thread::sleep(Duration::from_millis(1000));
@@ -1268,6 +1272,126 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+        }
+    }
+
+    // The hook's resize repair replays the prompt's RETURNED text from the
+    // start of a row (`shell::POWERSHELL_HOOK`, part 3). A prompt that draws
+    // part of itself with `Write-Host` returns only the rest, which starts
+    // wherever `Write-Host` left the cursor — so it must be left to PSReadLine.
+    // It used to be left alone only by luck: the cursor check rarely matches
+    // such a prompt. This is a prompt it DOES match. `Write-Host` draws 199
+    // cells and the prompt returns 40, so the returned text starts on the LAST
+    // cell of a 200-column row; 40 is a whole row at the old width, which makes
+    // the check read the cursor as "flush with the old edge". Replayed from the
+    // row's start, the text was drawn one cell to the right of where it was and
+    // the command typed after it landed one cell late. Windows-only: CI's
+    // Windows job only type-checks it, so run it locally.
+    #[cfg(windows)]
+    #[test]
+    fn a_prompt_drawn_with_write_host_is_left_to_psreadline() {
+        use portable_pty::{native_pty_system, PtySize};
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let shells: Vec<String> = crate::shell::resolved_default_candidates()
+            .iter()
+            .filter(|p| super::shell_kind(p) == super::ShellKind::PowerShell)
+            .cloned()
+            .collect();
+        assert!(!shells.is_empty(), "Windows PowerShell ships with Windows");
+
+        for program in &shells {
+            let size = |cols| PtySize { rows: 30, cols, pixel_width: 0, pixel_height: 0 };
+            let pair = native_pty_system().openpty(size(40)).unwrap();
+            let mut cmd = super::shell_command(program, &std::env::temp_dir().to_string_lossy());
+            cmd.env_remove("PSExecutionPolicyPreference");
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let out = Arc::new(Mutex::new(String::new()));
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let sink = Arc::clone(&out);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    sink.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            });
+            let mut writer = pair.master.take_writer().unwrap();
+            let mut send = |line: &str| {
+                writer.write_all(line.as_bytes()).unwrap();
+                writer.flush().unwrap();
+            };
+            let wait_for = |needle: &str| {
+                let deadline = Instant::now() + Duration::from_secs(45);
+                while Instant::now() < deadline {
+                    if out.lock().unwrap().contains(needle) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                false
+            };
+
+            // The user's prompt, as the hook calls it: `Write-Host` draws 199
+            // cells, then 40 are returned (`r` x38 and `> `). The prompt that
+            // follows this command is drawn with it, at 40 columns.
+            send(
+                "try { Set-PSReadLineOption -HistorySaveStyle SaveNothing } catch { }; \
+                 $global:__BeecorkPrompt = { Write-Host ('w' * 199) -NoNewline; ('r' * 38) + '> ' }; \
+                 'BCK' + '-READY'\r",
+            );
+            assert!(wait_for("BCK-READY"), "{program} never became ready");
+            std::thread::sleep(Duration::from_millis(1000));
+
+            pair.master.resize(size(200)).unwrap();
+            std::thread::sleep(Duration::from_millis(2000));
+
+            send("'BCK' + '-ONE'\r");
+            assert!(wait_for("BCK-ONE"), "{program}: the command after the resize never ran");
+
+            // The row the command was typed on, from the console's own buffer.
+            send(
+                "$r = $Host.UI.RawUI; $w = $r.BufferSize.Width; 'BCK' + '-ROW=' + \
+                 ((0..$r.CursorPosition.Y | ForEach-Object { -join ($r.GetBufferContents(\
+                 (New-Object System.Management.Automation.Host.Rectangle 0, $_, ($w - 1), $_)) | \
+                 ForEach-Object { $_.Character }) } | Where-Object { $_ -like '*-ONE''*' } | \
+                 Select-Object -First 1) -replace '\\s+$', '') + '=END'\r",
+            );
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let (text, row) = loop {
+                let text = out.lock().unwrap().clone();
+                let found = text
+                    .match_indices("BCK-ROW=")
+                    .map(|(i, _)| &text[i + "BCK-ROW=".len()..])
+                    .find(|rest| rest.starts_with('r') && rest.contains("=END"))
+                    .and_then(|rest| rest.split("=END").next())
+                    .map(str::to_string);
+                if let Some(row) = found {
+                    break (text, row);
+                }
+                assert!(Instant::now() < deadline, "{program}: no report:\n{text}");
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            // The returned text's first cell ends the row above; this row holds
+            // the other 39, then what was typed.
+            assert_eq!(
+                row,
+                format!("{}> 'BCK' + '-ONE'", "r".repeat(37)),
+                "{program}: the prompt must stay where Write-Host and PSReadLine drew it"
+            );
+            assert!(
+                !text.contains("CategoryInfo"),
+                "{program}: the hook printed an error:\n{text}"
+            );
+
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 

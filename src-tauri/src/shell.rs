@@ -40,9 +40,10 @@ static CHAIN: OnceLock<Vec<String>> = OnceLock::new();
 /// The platform default chain, resolved ONCE and off the IPC thread. Finding
 /// PowerShell 7 walks `PATH` (a few `stat`s per entry, and an entry on a dead
 /// network share can stall for a long time), so `lib.rs` calls this on a
-/// background thread at startup, and `shell_info` — an async command — may call
-/// it too. It BLOCKS until the walk is done: never call it from a sync command.
-/// `pty_spawn` uses `default_candidates`.
+/// background thread at startup, and `shell_info` may call it too, from the
+/// blocking pool. It BLOCKS until the walk is done: never call it from a sync
+/// command, nor straight from an async one (that parks one of the few async
+/// workers). `pty_spawn` uses `default_candidates`.
 pub(crate) fn resolved_default_candidates() -> &'static [String] {
     CHAIN.get_or_init(resolve_default_chain)
 }
@@ -60,6 +61,13 @@ pub(crate) fn default_candidates() -> Vec<String> {
         Some(chain) => chain.clone(),
         None => quick_chain(),
     }
+}
+
+/// Is the default chain the resolved one yet? Once true, true for good — so a
+/// `true` read BEFORE `default_candidates` means that call gets the resolved
+/// chain. Never blocks.
+pub(crate) fn default_is_resolved() -> bool {
+    CHAIN.get().is_some()
 }
 
 #[cfg(windows)]
@@ -255,12 +263,17 @@ pub(crate) fn launch_args(program: &str) -> &'static [&'static str] {
 ///    changes — a theme's failed-command colour included.
 ///
 ///    It acts only when it can be exact: the prompt is one string holding
-///    nothing but text, colours (SGR) and OSC marks, and the cursor sits
+///    nothing but text, colours (SGR) and OSC marks, the user's prompt drew
+///    nothing itself (the cursor is where it was before that prompt ran: a
+///    `Write-Host` prompt returns only its last part, which starts wherever
+///    `Write-Host` stopped, not at the start of a row), and the cursor sits
 ///    precisely where a prompt of that many cells must end at the new width —
 ///    or ON its last cell, when it was drawn flush with the OLD right edge: the
 ///    console holds the cursor there until the next character, and keeps it
 ///    there through the reflow. Anything else — a prompt drawn with
-///    `Write-Host`, cursor movement, a second line, a prompt that ends flush
+///    `Write-Host` (pinned by `a_prompt_drawn_with_write_host_is_left_to_psreadline`:
+///    the cursor check alone let one through, one cell off), cursor movement,
+///    a second line, a prompt that ends flush
 ///    with the NEW right edge — is left to PSReadLine exactly as before. So are
 ///    text already typed when the width changes and a key pressed in the
 ///    ~300 ms before the handler runs: the old behaviour, which Enter cures.
@@ -277,19 +290,35 @@ pub(crate) const POWERSHELL_HOOK: &str = concat!(
     "} ",
     "} catch { if ($global:Error.Count) { $global:Error.RemoveAt(0) } }; ",
     "$global:__BeecorkPrompt = $function:prompt; ",
+    // Every variable the wrapper and the handler read, set now: a profile may
+    // have turned on Set-StrictMode, under which reading one that was never set
+    // throws — and a throwing prompt is the user's prompt gone.
+    "$global:__BeecorkRedraw = $false; $global:__BeecorkShown = $null; ",
+    "$global:__BeecorkWhole = $false; $global:__BeecorkWidth = 0; ",
     "function global:prompt { ",
     // The resize handler's redraw: the text as last shown, not a re-evaluation.
     "if ($global:__BeecorkRedraw) { return $global:__BeecorkShown }; ",
     "$beecorkOk = $global:?; ",
+    // Set before anything can fail: under Set-StrictMode an unset variable
+    // throws when read.
+    "$beecorkAt = $null; ",
     // The folder first: the width has no console to read in a redirected
     // session, and a throw there must not cost the folder tracking.
     "try { if ($PWD.Provider.Name -eq 'FileSystem') { [System.IO.Directory]::SetCurrentDirectory($PWD.ProviderPath) }; ",
-    "$global:__BeecorkWidth = [Console]::BufferWidth } ",
+    "$global:__BeecorkWidth = [Console]::BufferWidth; ",
+    "$beecorkAt = '' + [Console]::CursorLeft + ',' + [Console]::CursorTop } ",
     "catch { if ($global:Error.Count) { $global:Error.RemoveAt(0) } }; ",
     // Nothing may run between this statement and the user's prompt: it is what
     // sets the `$?` their prompt reads.
     "if (-not $beecorkOk) { Write-Error '' -ErrorAction Ignore }; ",
     "$global:__BeecorkShown = if ($global:__BeecorkPrompt) { & $global:__BeecorkPrompt } else { 'PS ' + $PWD.Path + '> ' }; ",
+    // Is the returned text the WHOLE prompt? Not if the user's prompt moved the
+    // cursor itself (`Write-Host`): then the text starts wherever that left it,
+    // and the resize handler, which replays it from the start of a row, must
+    // leave this prompt alone.
+    "$global:__BeecorkWhole = $false; ",
+    "try { $global:__BeecorkWhole = $null -ne $beecorkAt -and $beecorkAt -eq ('' + [Console]::CursorLeft + ',' + [Console]::CursorTop) } ",
+    "catch { if ($global:Error.Count) { $global:Error.RemoveAt(0) } }; ",
     "if ($null -ne $global:__BeecorkShown) { $global:__BeecorkShown } ",
     "}; ",
     "Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -SupportEvent -Action { ",
@@ -301,7 +330,7 @@ pub(crate) const POWERSHELL_HOOK: &str = concat!(
     "$l = $null; $c = 0; ",
     "[Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$l, [ref]$c); ",
     "$p = $global:__BeecorkShown; ",
-    "if (-not $l -and $p -is [string]) { ",
+    "if (-not $l -and $p -is [string] -and $global:__BeecorkWhole) { ",
     // What takes no cell: colours, and OSC marks up to their BEL or ST.
     r"$t = $p -replace '\x1b\[[0-9;:]*m|\x1b\][^\x07\x1b]*(\x07|\x1b.)', ''; ",
     "$n = $Host.UI.RawUI.LengthInBufferCells($t); ",
@@ -338,20 +367,35 @@ pub struct ShellInfo {
 
 /// The program the last DEFAULT session actually started — not necessarily the
 /// first candidate: a pwsh that is found but will not launch falls through to
-/// Windows PowerShell, and Settings must name what really runs.
+/// Windows PowerShell, and Settings must name what really runs. Only a session
+/// started from the RESOLVED chain counts: one that started while the `PATH`
+/// walk was still running took the chain without PowerShell 7
+/// (`default_candidates`), and recording it made Settings suggest installing
+/// PowerShell 7 to someone who has it — and whose next tab gets it.
 static STARTED_DEFAULT: Mutex<Option<String>> = Mutex::new(None);
 
-/// Called by `pty_spawn` after a default (no explicit shell) session started.
+/// Called by `pty_spawn` after a default (no explicit shell) session started
+/// from the resolved chain (`default_is_resolved`).
 pub(crate) fn record_started_default(program: &str) {
     // Survive a poisoned lock (see `sessions()` in pty.rs): it holds one value
     // replaced wholesale, so a panic can leave it stale but never torn.
     *STARTED_DEFAULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(program.to_string());
 }
 
-/// What Settings needs to render the shell choice. Async: the first call may be
-/// the one that walks `PATH` (see `default_candidates`).
-#[tauri::command(async)]
-pub fn shell_info() -> ShellInfo {
+/// What Settings needs to render the shell choice. Before any default session
+/// has started it asks the resolved chain, and the first such call may have to
+/// wait for the `PATH` walk (`resolved_default_candidates`) — for as long as a
+/// dead network share stalls it. So it waits on the blocking pool: as a plain
+/// `command(async)` it would park one of the `num_cpus` async workers every
+/// other async command (git status, the status poll) shares.
+#[tauri::command]
+pub async fn shell_info() -> Result<ShellInfo, String> {
+    tauri::async_runtime::spawn_blocking(shell_info_now)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn shell_info_now() -> ShellInfo {
     let started = STARTED_DEFAULT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -494,6 +538,13 @@ mod tests {
         assert!(full.contains("HOOKED=True"), "{full}");
         assert!(full.contains("PROMPT=PS "), "{full}");
         assert!(full.contains("ERRORS=0"), "{full}");
+
+        // A profile may turn on strict mode, under which reading a variable that
+        // was never set throws: the hook must not read one.
+        let strict = run("Set-StrictMode -Version Latest; ");
+        assert!(strict.contains("HOOKED=True"), "{strict}");
+        assert!(strict.contains("PROMPT=PS "), "{strict}");
+        assert!(strict.contains("ERRORS=0"), "{strict}");
     }
 
     #[test]
