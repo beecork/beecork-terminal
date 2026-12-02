@@ -149,7 +149,7 @@ vi.mock("@xterm/addon-webgl", () => ({
 }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
-const invoke = vi.fn((..._args: unknown[]) => Promise.resolve());
+const invoke = vi.fn((..._args: unknown[]): Promise<unknown> => Promise.resolve());
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invoke(...args),
   Channel: class {
