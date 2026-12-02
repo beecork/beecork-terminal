@@ -104,12 +104,12 @@ describe("SubfoldersModal", () => {
       expect(m.onOpen).toHaveBeenLastCalledWith(folders, null);
     });
 
-    // The button says Antigravity; what is typed is its command, agy.
-    it("labels agy as Antigravity but hands over the name agy", () => {
+    // The button says antigravity; what is typed is its command, agy.
+    it("labels agy as antigravity but hands over the name agy", () => {
       const m = show();
       expect(m.button("agy")).toBeUndefined();
       fireEvent.click(m.all());
-      fireEvent.click(m.button("Antigravity"));
+      fireEvent.click(m.button("antigravity"));
       fireEvent.click(m.button("Open 3 sessions"));
       expect(m.onOpen).toHaveBeenCalledWith(folders, "agy");
     });

@@ -24,7 +24,7 @@ interface Props {
 const AGENT_LABEL: Record<StartAgent, string> = {
   claude: "claude",
   codex: "codex",
-  agy: "Antigravity",
+  agy: "antigravity",
 };
 
 /** What the "start in each" choice is stored as when it is "nothing". */
