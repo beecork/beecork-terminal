@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { basename } from "../lib/paths";
 import { usePersistedState } from "../lib/persist";
-import { isResumableAgent, START_AGENTS, type ResumableAgent } from "../lib/sessions";
+import { isStartAgent, START_AGENTS, type StartAgent } from "../lib/sessions";
 
 interface Folder {
   name: string;
@@ -17,8 +17,15 @@ interface Props {
   error?: string;
   onCancel: () => void;
   /** the folders the user kept ticked, and the agent to start in each (or none) */
-  onOpen: (folders: Folder[], agent: ResumableAgent | null) => void;
+  onOpen: (folders: Folder[], agent: StartAgent | null) => void;
 }
+
+/** What a button says; the command typed is `startCommand`'s, not this. */
+const AGENT_LABEL: Record<StartAgent, string> = {
+  claude: "claude",
+  codex: "codex",
+  agy: "Antigravity",
+};
 
 /** What the "start in each" choice is stored as when it is "nothing". */
 const NO_AGENT = "none";
@@ -29,7 +36,7 @@ const NO_AGENT = "none";
  *
  * It is a pick-list and not a yes/no because the folder this is used on is a
  * folder of projects, and such a folder holds more than anyone wants open at
- * once: everything starts ticked, and "All" clears the lot in one click.
+ * once: nothing starts ticked, the user ticks what they need, and "All" ticks the lot in one click.
  *
  * The agent is a CHOICE because the app is not tied to one. It is offered from
  * the allowlist and nothing else (see `startCommand`): whatever is picked here
@@ -37,14 +44,12 @@ const NO_AGENT = "none";
  * remembered, so someone who always uses the same agent chooses it once.
  */
 export default function SubfoldersModal({ parent, folders, error, onCancel, onOpen }: Props) {
-  const [picked, setPicked] = useState<ReadonlySet<string>>(
-    () => new Set(folders.map((f) => f.path))
-  );
-  const [agent, setAgent] = usePersistedState<ResumableAgent | null>(
+  const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set());
+  const [agent, setAgent] = usePersistedState<StartAgent | null>(
     "beecork.subfolderAgent",
     START_AGENTS[0],
     // Storage is untrusted: anything but a known agent or "nothing" is the default.
-    (raw) => (isResumableAgent(raw) ? raw : raw === NO_AGENT ? null : START_AGENTS[0]),
+    (raw) => (isStartAgent(raw) ? raw : raw === NO_AGENT ? null : START_AGENTS[0]),
     (v) => v ?? NO_AGENT
   );
 
@@ -152,7 +157,7 @@ export default function SubfoldersModal({ parent, folders, error, onCancel, onOp
                       aria-pressed={agent === a}
                       onClick={() => setAgent(a)}
                     >
-                      {a}
+                      {AGENT_LABEL[a]}
                     </button>
                   ))}
                 </div>

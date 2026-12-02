@@ -350,7 +350,13 @@ describe("subfolderTargets", () => {
 // What is typed into a new session's shell, with Enter, without anyone clicking.
 describe("startCommand", () => {
   it("is the agent's own name for every agent on the allowlist", () => {
-    expect(START_AGENTS.map((a) => startCommand(a))).toEqual(["claude", "codex"]);
+    expect(START_AGENTS.map((a) => startCommand(a))).toEqual(["claude", "codex", "agy"]);
+  });
+
+  it("starts agy, which is not resumable", () => {
+    expect(startCommand("agy")).toBe("agy");
+    expect(isResumableAgent("agy")).toBe(false);
+    expect(resumeCommand("agy")).toBeNull();
   });
 
   // The value can come out of storage, so anything else must type nothing at all.

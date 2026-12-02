@@ -48,17 +48,20 @@ describe("SubfoldersModal", () => {
     localStorage.clear();
   });
 
-  it("offers every folder ticked, and opens them all with the first agent", () => {
+  it("offers every folder unticked, and will not open until one is ticked", () => {
     const m = show();
-    expect(folders.every((f) => m.box(f.name).checked)).toBe(true);
-    expect(m.all().checked).toBe(true);
-    fireEvent.click(m.button("Open 3 sessions"));
-    expect(m.onOpen).toHaveBeenCalledWith(folders, "claude");
+    expect(folders.some((f) => m.box(f.name).checked)).toBe(false);
+    expect(m.all().checked).toBe(false);
+    const open = m.button("Open 0 sessions");
+    expect(open.disabled).toBe(true);
+    fireEvent.click(open);
+    expect(m.onOpen).not.toHaveBeenCalled();
   });
 
-  it("opens only what is left ticked, in listing order", () => {
+  it("opens only what was ticked, in listing order", () => {
     const m = show();
-    fireEvent.click(m.box("exp2"));
+    fireEvent.click(m.box("exp3"));
+    fireEvent.click(m.box("exp1"));
     expect(m.all().checked).toBe(false);
     expect(m.all().indeterminate).toBe(true); // some, not all
     fireEvent.click(m.button("Open 2 sessions"));
@@ -66,27 +69,22 @@ describe("SubfoldersModal", () => {
   });
 
   // The case the list exists for: a folder of thirty projects of which five are
-  // wanted. One click clears them all; then tick the five.
-  it("clears and re-ticks everything from the All row", () => {
+  // wanted, and also the one where all of them are.
+  it("ticks and clears everything from the All row", () => {
     const m = show();
     fireEvent.click(m.all());
-    expect(folders.some((f) => m.box(f.name).checked)).toBe(false);
-    const open = m.button(/^Open 0 sessions$/);
-    expect(open.disabled).toBe(true); // nothing to open
-    fireEvent.click(open);
-    expect(m.onOpen).not.toHaveBeenCalled();
-
-    fireEvent.click(m.box("exp3"));
-    fireEvent.click(m.button("Open 1 session"));
-    expect(m.onOpen).toHaveBeenCalledWith([folders[2]], "claude");
-
-    fireEvent.click(m.all()); // from "some" → all
     expect(folders.every((f) => m.box(f.name).checked)).toBe(true);
+    fireEvent.click(m.button("Open 3 sessions"));
+    expect(m.onOpen).toHaveBeenCalledWith(folders, "claude");
+
+    fireEvent.click(m.all()); // all -> none
+    expect(folders.some((f) => m.box(f.name).checked)).toBe(false);
   });
 
   it("has no All row for a single folder", () => {
     const m = show({ folders: [folders[0]] });
     expect(m.all()).toBeNull();
+    fireEvent.click(m.box("exp1"));
     fireEvent.click(m.button("Open 1 session"));
     expect(m.onOpen).toHaveBeenCalledWith([folders[0]], "claude");
   });
@@ -94,6 +92,7 @@ describe("SubfoldersModal", () => {
   describe("what starts in each", () => {
     it("can be another agent, or nothing", () => {
       const m = show();
+      fireEvent.click(m.all());
       fireEvent.click(m.button("codex"));
       expect(m.button("codex").getAttribute("aria-pressed")).toBe("true");
       expect(m.button("claude").getAttribute("aria-pressed")).toBe("false");
@@ -105,6 +104,16 @@ describe("SubfoldersModal", () => {
       expect(m.onOpen).toHaveBeenLastCalledWith(folders, null);
     });
 
+    // The button says Antigravity; what is typed is its command, agy.
+    it("labels agy as Antigravity but hands over the name agy", () => {
+      const m = show();
+      expect(m.button("agy")).toBeUndefined();
+      fireEvent.click(m.all());
+      fireEvent.click(m.button("Antigravity"));
+      fireEvent.click(m.button("Open 3 sessions"));
+      expect(m.onOpen).toHaveBeenCalledWith(folders, "agy");
+    });
+
     it("is remembered for the next time", () => {
       const first = show();
       fireEvent.click(first.button("Nothing"));
@@ -113,6 +122,7 @@ describe("SubfoldersModal", () => {
 
       const again = show();
       expect(again.button("Nothing").getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(again.all());
       fireEvent.click(again.button("Open 3 sessions"));
       expect(again.onOpen).toHaveBeenCalledWith(folders, null);
     });
@@ -123,6 +133,7 @@ describe("SubfoldersModal", () => {
       localStorage.setItem(AGENT_KEY, "rm -rf ~");
       const m = show();
       expect(m.button("claude").getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(m.all());
       fireEvent.click(m.button("Open 3 sessions"));
       expect(m.onOpen).toHaveBeenCalledWith(folders, "claude");
     });

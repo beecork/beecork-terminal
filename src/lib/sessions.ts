@@ -68,7 +68,7 @@ export interface Session {
    *  it in the dialog. Cleared the moment the pane takes it (see `spawn` in
    *  TerminalPane). Persisted, because a pane starts its shell only when first
    *  shown: a session not opened yet must keep its promise across a relaunch. */
-  startAgent?: ResumableAgent;
+  startAgent?: StartAgent;
 }
 
 /** Toggle one mark on a session's set. Pure and order-preserving (marks render
@@ -144,9 +144,16 @@ export function resumeCommand(agent: string, sessionId?: string): string | null 
 }
 
 /** The agents "Open subfolders as sessions" can start, in the order its dialog
- *  offers them: the same allowlist, because what it stands for is the same —
+ *  offers them: an allowlist of its own (the resume one plus `agy`) —
  *  the only names this app will ever type into a shell and press Enter on. */
-export const START_AGENTS: readonly ResumableAgent[] = RESUMABLE;
+const STARTABLE = ["claude", "codex", "agy"] as const;
+export type StartAgent = (typeof STARTABLE)[number];
+export function isStartAgent(agent: string | undefined): agent is StartAgent {
+  return !!agent && (STARTABLE as readonly string[]).includes(agent);
+}
+/** Can be STARTED but not resumed: `agy` (Antigravity) has no resolver in the
+ *  backend, so it is deliberately absent from RESUMABLE. */
+export const START_AGENTS: readonly StartAgent[] = STARTABLE;
 
 /**
  * The line that starts an agent from scratch, or `null` for anything not on the
@@ -155,8 +162,8 @@ export const START_AGENTS: readonly ResumableAgent[] = RESUMABLE;
  * the allowlist does not know must come out as "type nothing".
  */
 export function startCommand(agent: string | undefined): string | null {
-  if (!isResumableAgent(agent)) return null;
-  const start: Record<ResumableAgent, string> = { claude: "claude", codex: "codex" };
+  if (!isStartAgent(agent)) return null;
+  const start: Record<StartAgent, string> = { claude: "claude", codex: "codex", agy: "agy" };
   return start[agent];
 }
 
@@ -412,7 +419,7 @@ export function useSessions() {
           resumeSessionId: isResumableAgent(s.agent) ? s.agentSession : undefined,
           // And the same again: this one is typed with nobody clicking, so a
           // stored name the allowlist does not know must never survive the read.
-          startAgent: isResumableAgent(s.start) ? s.start : undefined,
+          startAgent: isStartAgent(s.start) ? s.start : undefined,
         };
       });
       const first = items.find((i) => !isDivider(i)) as Session;
@@ -498,7 +505,7 @@ export function useSessions() {
   // a session not opened before a relaunch came back in the default folder.
   const createMany = useCallback(
     (
-      specs: { cwd: string; name: string; startAgent?: ResumableAgent }[],
+      specs: { cwd: string; name: string; startAgent?: StartAgent }[],
       afterId?: string
     ): string[] => {
       const made: Session[] = specs.map((sp) => ({
