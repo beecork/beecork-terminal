@@ -589,7 +589,7 @@ export default function TerminalPane({
             const replaces = keySelReplaces(e);
             const erase =
               replaces && term.buffer.active.type === "normal" && keySelOnScreen() === "ours"
-                ? keySelErase(keySel, keySelScreen())
+                ? keySelErase(keySel, keySelScreen(), performance.now())
                 : null;
             // Any other key ends it — and takes the highlight off, because a
             // key that sends the program nothing (Caps Lock, Shift+PageUp)
