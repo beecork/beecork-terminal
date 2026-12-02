@@ -377,10 +377,12 @@ body {
 .term-zoom {
   position: absolute;
   bottom: 10px;
-  /* 18, like the close ✕ above it: xterm's scrollbar runs in a lane that ends
+  /* 26, like the close ✕ above it: xterm's scrollbar runs in a lane that ends
      16px in from this edge (see `.terminal-mount`), and at 12 this sat on the
-     last 4px of it — over the slider whenever the view is at the bottom. */
-  right: 18px;
+     last 4px of it — over the slider whenever the view is at the bottom. 26
+     rather than 18 so the control's right edge lines up with the right end of
+     an agent's input-box rules, which stop short of that lane. */
+  right: 26px;
   z-index: 15;
   background: color-mix(in srgb, var(--panel-header) 82%, transparent);
   border: 1px solid var(--border);
@@ -396,7 +398,7 @@ body {
 .term-close {
   position: absolute;
   top: 10px;
-  right: 18px;
+  right: 26px; /* same line as `.term-zoom` */
   z-index: 15;
   display: flex;
   align-items: center;
