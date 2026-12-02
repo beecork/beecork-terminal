@@ -46,7 +46,11 @@ read it before changing that mechanism.
   PSReadLine redraw it in place (`InvokePrompt`), REPLAYING the stored text
   rather than evaluating the user's prompt again. It acts only when the cursor
   is exactly where that prompt must end, else it leaves PSReadLine alone; the
-  statement before the user's prompt call must stay the `$?` one.
+  statement before the user's prompt call must stay the `$?` one. Nor for a
+  prompt that moved the cursor itself (`Write-Host`): its returned text starts
+  where that left off, not at a row's start, and one replayed there was drawn a
+  cell off. Every variable the hook reads is set when it installs — under a
+  profile's `Set-StrictMode` an unset one throws, and the prompt was gone.
   The hook does NOTHING outside `FullLanguage` mode:
   under WDAC/AppLocker its .NET calls are refused, the error escaped `prompt` on
   every command, and the user's prompt was gone. It must stay one line with no
@@ -54,7 +58,8 @@ read it before changing that mechanism.
   that starts the real one; `find_pwsh` launches what its `.shim` names, or the
   process whose cwd we poll would be the stand-in's and never move. The proofs
   that need a real PowerShell — `powershell_sessions_follow_cd_and_can_run_local_scripts`,
-  `a_folded_powershell_prompt_survives_being_widened` and
+  `a_folded_powershell_prompt_survives_being_widened`,
+  `a_prompt_drawn_with_write_host_is_left_to_psreadline` and
   `the_hook_leaves_a_constrained_powershell_alone` — are Windows-only and CI
   never runs them: run `cargo test` on Windows when touching any of this.
 - **Spawn a login shell (`-l`) on unix.** Without it `~/.zprofile` never runs,
