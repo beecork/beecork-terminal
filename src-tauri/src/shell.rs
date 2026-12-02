@@ -141,13 +141,17 @@ fn first_on_path(path: &OsStr, exe: &str, exists: impl Fn(&Path) -> bool) -> Opt
 /// whose working directory never moves, and that is the directory the status
 /// poll reads: the file panel, git status and new tabs would freeze on the start
 /// folder. So launch what it points at. (Written from Scoop's documented shim
-/// format; not run against a Scoop install.)
+/// format; not run against a Scoop install.) Only an ABSOLUTE target is
+/// followed, for the reason `first_on_path` skips relative entries: a relative
+/// one resolves against the app's own cwd, so a `.shim` saying `path = pwsh.exe`
+/// would make a `pwsh.exe` in whatever folder the app was launched from every
+/// session's shell. Scoop always writes the full path.
 #[cfg(windows)]
 fn unshimmed(exe: PathBuf) -> PathBuf {
     std::fs::read_to_string(exe.with_extension("shim"))
         .ok()
         .and_then(|text| shim_target(&text))
-        .filter(|target| is_launchable(target))
+        .filter(|target| target.is_absolute() && is_launchable(target))
         .unwrap_or(exe)
 }
 
