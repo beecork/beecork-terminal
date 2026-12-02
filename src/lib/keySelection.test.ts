@@ -3,6 +3,7 @@ import {
   isModifierOnly,
   isSelectionKey,
   keySelErase,
+  keySelHighlight,
   keySelPress,
   keySelRange,
   keySelReplaces,
@@ -737,5 +738,33 @@ describe("deleting the selected text", () => {
       const sel = selectedLeft(s, 6, 4, 4); // "tail": no row boundary inside it
       expect(keySelErase(sel, s, 2)).toBe(DEL.repeat(4));
     });
+  });
+});
+
+describe("whose highlight is on screen", () => {
+  const at = (x0: number, y0: number, x1: number, y1: number) => ({
+    start: { x: x0, y: y0 },
+    end: { x: x1, y: y1 },
+  });
+
+  it("is ours while it is the one drawn, and drifted when xterm moved it up", () => {
+    expect(keySelHighlight(at(4, 10, 9, 10), at(4, 10, 9, 10))).toBe("ours");
+    expect(keySelHighlight(at(4, 10, 9, 10), at(4, 9, 9, 9))).toBe("drifted");
+  });
+
+  it("is theirs once anything else changed it, and gone once it was cleared", () => {
+    expect(keySelHighlight(at(4, 10, 9, 10), at(0, 0, 79, 30))).toBe("theirs"); // Select all
+    expect(keySelHighlight(at(4, 10, 9, 10), undefined)).toBe("theirs"); // a click cleared it
+  });
+
+  it("is none when nothing is drawn and nothing is selected", () => {
+    expect(keySelHighlight(undefined, undefined)).toBe("none");
+  });
+
+  // Ours is taken off while its text is looked for after it moved (up to
+  // KEY_SEL_GIVE_UP_MS). A Select all or a search match made in that moment
+  // must not be painted over when ours is found again.
+  it("is theirs when a highlight appears while ours is off the screen", () => {
+    expect(keySelHighlight(undefined, at(0, 0, 79, 30))).toBe("theirs");
   });
 });

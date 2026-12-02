@@ -360,3 +360,38 @@ export function keySelErase(sel: KeySel, screen: KeySelScreen, now: number): str
   if (presses === 0) return null;
   return ERASE_KEYS[sel.head < sel.anchor ? "delete" : "backspace"].repeat(presses);
 }
+
+/** Where a highlight sits: the cells it starts and ends on, as xterm reports
+ *  them (`getSelectionPosition`). */
+export type SelectionPosition = {
+  start: { x: number; y: number };
+  end: { x: number; y: number };
+};
+
+/** Whose highlight is on screen. `drawn` is what xterm reported right after
+ *  ours was last drawn (undefined while none of ours is on screen); `now` is
+ *  what it reports now. xterm moves its own copy up a row for every line
+ *  trimmed off a full scrollback — right for text that scrolled, wrong for an
+ *  input box redrawn in place ("drifted": in a long agent session the
+ *  highlight slid off the text, a row per line printed). Whatever else selects
+ *  or clears — the mouse, the search box, Select all, a paste — is not ours to
+ *  undo ("theirs").
+ *
+ *  That includes a highlight that appears while OURS is off the screen, hidden
+ *  while its text is looked for after it moved: with nothing of ours drawn,
+ *  any highlight is someone else's. Answering "none" there let the hidden one
+ *  come back over a Select all or a search match made in that half-second, and
+ *  Ctrl+C then copied the old range. */
+export function keySelHighlight(
+  drawn: SelectionPosition | undefined,
+  now: SelectionPosition | undefined
+): "none" | "ours" | "drifted" | "theirs" {
+  if (!drawn) return now ? "theirs" : "none";
+  const same =
+    now &&
+    now.start.x === drawn.start.x &&
+    now.end.x === drawn.end.x &&
+    now.end.y - now.start.y === drawn.end.y - drawn.start.y;
+  if (!same) return "theirs";
+  return now.start.y === drawn.start.y ? "ours" : "drifted";
+}
