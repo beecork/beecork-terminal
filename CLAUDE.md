@@ -399,10 +399,15 @@ and no devtools — so without this file a crash report is the words "it crashed
     second insert then overwrites and drops the first handle, whose reader thread
     fails the token guard and never reaps it. That is the ⌘N "lost Claude Code"
     regression's exact shape, which a release already paid for; converting it
-    means claiming the id atomically under ONE guard first. The same
-    serialization guarantees a `pty_kill(id)` issued before a `pty_spawn(id)`
-    (HMR remount, ErrorBoundary "Try again") cannot land after it and kill the
-    fresh shell. Neither blocks: the kill+wait is detached. `pty_spawn`
+    means claiming the id atomically under ONE guard first. That serializes
+    the commands in the order they ARRIVE, which is not the order they were
+    sent: each invoke is its own request, and right after a page load a
+    remount's `pty_spawn(id)` was handled before the `pty_kill(id)` sent ahead
+    of it in 4 of 6 loads — the late kill took the fresh shell ("[process
+    exited]" in an untouched pane; every load in dev, where StrictMode
+    remounts; "Try again" in a release). So the pane does not send that spawn
+    until its kill is answered (`killsInFlight` in `TerminalPane`). Neither
+    blocks: the kill+wait is detached. `pty_spawn`
     must never WAIT for the default-shell lookup either: finding pwsh walks
     `PATH`, and one entry on a dead network share stalls. A thread in `setup`
     does the walk (`shell::resolved_default_candidates`); `pty_spawn` only reads

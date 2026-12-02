@@ -586,10 +586,13 @@ pub fn pty_resize(
 }
 
 /// Sync ON PURPOSE, like `pty_write`: after `reap_detached` this is enqueue-only
-/// (one `remove` under lock, one signal, one thread spawn), and staying on the
-/// IPC thread is what guarantees a `pty_kill(id)` issued before a `pty_spawn(id)`
-/// — an HMR remount, ErrorBoundary "Try again" — cannot land AFTER it and kill
-/// the shell that spawn just started. See the threading rule in CLAUDE.md.
+/// (one `remove` under lock, one signal, one thread spawn), and on the IPC thread
+/// it is ordered with `pty_spawn` — in the order the two requests ARRIVE, which
+/// is not always the order they were sent. A remount (HMR, ErrorBoundary "Try
+/// again") kills an id and spawns it again at once, and a kill that arrived
+/// second took the shell that spawn had just started; the pane therefore sends
+/// that spawn only once this has answered (`killsInFlight` in TerminalPane).
+/// See the threading rule in CLAUDE.md.
 #[tauri::command]
 pub fn pty_kill(state: tauri::State<PtyState>, id: String) -> Result<(), String> {
     take_and_reap(&state, &id);

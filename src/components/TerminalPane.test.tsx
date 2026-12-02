@@ -260,6 +260,83 @@ describe("TerminalPane lazy build", () => {
     expect(spawns()).toHaveLength(1);
   });
 
+  // A remount (StrictMode, HMR, the error boundary's "Try again") kills the
+  // session and spawns the same id again at once. The backend does not always
+  // handle the two in the order they were sent, and a kill handled second took
+  // the new shell. So the new pane's spawn waits for the kill to be answered.
+  describe("a remount's spawn and the kill sent before it", () => {
+    let answerKill: () => void = () => {};
+    beforeEach(() => {
+      invoke.mockImplementation((cmd: unknown) =>
+        cmd === "pty_kill" ? new Promise<void>((r) => (answerKill = r)) : Promise.resolve()
+      );
+    });
+    afterEach(async () => {
+      // Leave no kill waiting for the next test.
+      await act(async () => answerKill());
+      invoke.mockImplementation(() => Promise.resolve());
+    });
+
+    it("waits until the kill is answered, then spawns", async () => {
+      const first = render(view(true));
+      await flushFrame();
+      expect(spawns()).toHaveLength(1);
+      first.unmount();
+
+      render(view(true));
+      await flushFrame();
+      expect(spawns()).toHaveLength(1); // held: the kill is not answered yet
+      await act(async () => answerKill());
+      expect(spawns()).toHaveLength(2);
+    });
+
+    it("spawns anyway when the kill is never answered", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const first = render(view(true));
+        await flushFrame();
+        first.unmount();
+        render(view(true));
+        await flushFrame();
+        expect(spawns()).toHaveLength(1);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1999);
+        });
+        expect(spawns()).toHaveLength(1);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1);
+        });
+        expect(spawns()).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("spawns nothing for a pane that was closed while it waited", async () => {
+      const first = render(view(true));
+      await flushFrame();
+      first.unmount();
+      const second = render(view(true));
+      await flushFrame();
+      second.unmount();
+      await act(async () => answerKill());
+      expect(spawns()).toHaveLength(1);
+    });
+
+    it("does not hold up a session the kill was not for", async () => {
+      const first = render(view(true));
+      await flushFrame();
+      first.unmount();
+      render(
+        <SettingsProvider>
+          <TerminalPane {...props} sessionId="s2" visible />
+        </SettingsProvider>
+      );
+      await flushFrame();
+      expect(spawns().map((c) => (c[1] as { id: string }).id)).toEqual(["s1", "s2"]);
+    });
+  });
+
   // The Windows shell choice reaches Rust as `pty_spawn`'s `shell`: null is the
   // platform default (PowerShell on Windows), "cmd" is Command Prompt. Rust owns
   // what those resolve to; the webview only forwards the user's pick.
